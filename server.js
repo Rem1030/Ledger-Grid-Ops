@@ -1,0 +1,2328 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+import 'dotenv/config';
+import express from 'express';
+import * as XLSX from 'xlsx';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const DB_PATH = path.join(__dirname, 'reports.db');
+const TEMPLATES_DIR = path.join(__dirname, 'templates');
+const STATIC_DIR = path.join(__dirname, 'static');
+
+const SERVER_BOOT_ID = crypto.randomBytes(12).toString('base64url');
+const IDLE_TIMEOUT_SECONDS = 30 * 60;
+const MAX_SESSION_SECONDS = 8 * 3600;
+const SINGLE_USER_NAME = 'Owner';
+const SINGLE_USER_PASSWORD_HASH =
+  'pbkdf2:sha256:600000$2db57ef09f6c301d$33c26e05f813fd95b3923a7fa838bc4fde1eb002d886f8cb08986ec427a18b2a';
+
+const SESSION_SECRET =
+  process.env.FLASK_SECRET_KEY && process.env.FLASK_SECRET_KEY.length >= 32
+    ? process.env.FLASK_SECRET_KEY
+    : crypto.randomBytes(48).toString('base64url');
+const COOKIE_NAME = 'lg_session';
+
+const BLANK_TOKEN = '__BLANK__';
+const MAX_FILTER_COLS = 12;
+const MAX_FILTER_VALUES = 500;
+const PREFERRED_SHEET_NAMES = new Set(['raw data', 'raw_data', 'data', 'notifications']);
+
+const CATEGORY_DEFINITIONS = {
+  step1_sla_timing: '1. Area, Status & SLA Timing (Col A–I)',
+  step2_work_priority: '2. Work Center, Coding & Priority (Col J–O)',
+  step3_notif_details: '3. Notification Dates & Details (Col P–S)',
+  step4_equip_personnel: '4. Equipment, Status & Personnel (Col T–AA)',
+  step5_ageing_summary: '5. Lead Time, SLA Ageing & Summary (Col AB–AN)',
+};
+
+const DEFAULT_GRAPH_CONFIG = {
+  fontFamily: 'Roboto',
+  fontSize: 13,
+  fontWeight: '500',
+  textColor: 'auto',
+  lineWidth: 3,
+  showDataLabels: false,
+  showGrid: true,
+  legendPosition: 'top',
+  chartColors: {
+    intake: '#4f46e5',
+    closed: '#06b6d4',
+    onTime: '#059669',
+    overdue: '#dc2626',
+    open: '#d97706',
+    compliance: '#7c3aed',
+  },
+  customTitles: {
+    monthlyLine: 'Intake & Closure Trend',
+    workCtrBar: 'Work Center SLA Split',
+    weeklyVolume: 'Weekly & Daily Operations Volume',
+    slaCompliance: 'SLA Compliance Rate %',
+    companyBreakdown: 'Company / Work Center Brand Breakdown',
+  },
+  chartTypes: {
+    monthlyLine: 'line',
+    weeklyVolume: 'bar',
+    companyBreakdown: 'bar',
+  },
+  customCharts: [],
+};
+
+let db;
+function getDb() {
+  if (!db) {
+    db = new DatabaseSync(DB_PATH);
+    db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS revoked_sessions (
+        sid TEXT PRIMARY KEY,
+        revoked_at REAL NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS report_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_name TEXT NOT NULL,
+        sheet_name TEXT NOT NULL,
+        uploaded_at TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        column_count INTEGER NOT NULL,
+        columns_json TEXT NOT NULL,
+        rows_json TEXT NOT NULL,
+        rows_blob BLOB,
+        is_confirmed INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE TABLE IF NOT EXISTS user_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        full_name TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        employee_id TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        photo_data_url TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS personal_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        data_url TEXT NOT NULL,
+        uploaded_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS music_tracks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        video_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT '',
+        duration TEXT NOT NULL DEFAULT '',
+        thumbnail_url TEXT NOT NULL DEFAULT '',
+        added_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS graph_preferences (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE IF NOT EXISTS company_colors (
+        id TEXT PRIMARY KEY,
+        company TEXT NOT NULL,
+        color TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        icon TEXT NOT NULL DEFAULT 'building',
+        icon_data_url TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS saved_graph_reports (
+        id TEXT PRIMARY KEY,
+        batch_id INTEGER NOT NULL DEFAULT 0,
+        batch_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        config_json TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS custom_charts (
+        id TEXT PRIMARY KEY,
+        chart_type TEXT NOT NULL DEFAULT 'bar',
+        report_name TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        variables_json TEXT NOT NULL DEFAULT '[]',
+        entries_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  }
+  return db;
+}
+
+// ---- Password verification & session cookie helpers ----
+function verifyPbkdf2Hash(storedHash, password) {
+  if (typeof password !== 'string' || !storedHash) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [method, salt, hexDigest] = parts;
+  const methodParts = method.split(':');
+  if (methodParts.length !== 3 || methodParts[0] !== 'pbkdf2') return false;
+  const alg = methodParts[1];
+  const iters = Number(methodParts[2]);
+  if (!Number.isFinite(iters) || iters < 1000) return false;
+  const expected = Buffer.from(hexDigest, 'hex');
+  const derived = crypto.pbkdf2Sync(password, salt, iters, expected.length, alg);
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
+function signSession(payload) {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  const data = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) {
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      out[k] = decodeURIComponent(v);
+    }
+  }
+  return out;
+}
+
+function isRequestHttps(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https';
+}
+
+function setSessionCookie(req, res, payload) {
+  const val = encodeURIComponent(signSession(payload));
+  const attrs = [`${COOKIE_NAME}=${val}`, 'Path=/', 'HttpOnly'];
+  if (isRequestHttps(req)) {
+    attrs.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const attrs = [`${COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isRequestHttps(req)) {
+    attrs.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function currentUser(req, res) {
+  const cookies = parseCookies(req);
+  const sess = verifySessionToken(cookies[COOKIE_NAME]);
+  if (!sess || !sess.uid || !sess.loginAt || !sess.lastSeen || !sess.sid || sess.boot !== SERVER_BOOT_ID) {
+    return null;
+  }
+  const now = Date.now() / 1000;
+  if (now - sess.loginAt > MAX_SESSION_SECONDS || now - sess.lastSeen > IDLE_TIMEOUT_SECONDS) {
+    if (res) clearSessionCookie(req, res);
+    return null;
+  }
+  const rev = getDb().prepare('SELECT 1 FROM revoked_sessions WHERE sid = ?').get(sess.sid);
+  if (rev) {
+    if (res) clearSessionCookie(req, res);
+    return null;
+  }
+  sess.lastSeen = now;
+  if (res) setSessionCookie(req, res, sess);
+  return { username: sess.username || SINGLE_USER_NAME, sid: sess.sid };
+}
+
+// ---- Brute-force throttling ----
+const FAILS = new Map();
+const IP_MAX_FAILS = 15;
+const IP_WINDOW = 15 * 60;
+const USER_FREE_FAILS = 5;
+const USER_MAX_LOCK = 15 * 60;
+
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+}
+
+function throttleWait(username, ip) {
+  const now = Date.now() / 1000;
+  let wait = 0;
+  const ipRec = FAILS.get(`ip:${ip}`);
+  if (ipRec && now - ipRec.last <= IP_WINDOW && ipRec.count >= IP_MAX_FAILS) {
+    wait = Math.max(wait, Math.floor(IP_WINDOW - (now - ipRec.last)));
+  }
+  if (username) {
+    const uRec = FAILS.get(`user:${username}`);
+    if (uRec && uRec.lockedUntil > now) {
+      wait = Math.max(wait, Math.floor(uRec.lockedUntil - now) + 1);
+    }
+  }
+  return wait;
+}
+
+function recordLoginFailure(username, ip) {
+  const now = Date.now() / 1000;
+  const rec = FAILS.get(`ip:${ip}`) || { count: 0, last: now, lockedUntil: 0 };
+  if (now - rec.last > IP_WINDOW) rec.count = 0;
+  rec.count += 1;
+  rec.last = now;
+  FAILS.set(`ip:${ip}`, rec);
+  if (username) {
+    const u = FAILS.get(`user:${username}`) || { count: 0, last: now, lockedUntil: 0 };
+    if (now - u.last > IP_WINDOW) u.count = 0;
+    u.count += 1;
+    u.last = now;
+    if (u.count > USER_FREE_FAILS) {
+      u.lockedUntil = now + Math.min(USER_MAX_LOCK, 30 * 2 ** (u.count - USER_FREE_FAILS - 1));
+    }
+    FAILS.set(`user:${username}`, u);
+  }
+}
+
+function clearLoginFailures(username) {
+  FAILS.delete(`user:${username}`);
+}
+
+const TRUSTED_HOST_SUFFIXES = [
+  '.run.app',
+  '.aistudio.google.com',
+  '.googleusercontent.com',
+  '.usercontent.goog',
+  '.web.app',
+  '.firebaseapp.com',
+];
+const HOST_HEADER_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+
+function extractHostname(hostValue) {
+  const raw = String(hostValue || '').trim();
+  if (!raw || raw.length > 255 || /[\s@/\\;?#\x00]/.test(raw)) return null;
+  if (!HOST_HEADER_RE.test(raw)) return null;
+  if (raw.startsWith('[')) {
+    const endIdx = raw.indexOf(']');
+    if (endIdx === -1) return null;
+    return raw.slice(1, endIdx).toLowerCase();
+  }
+  const idx = raw.lastIndexOf(':');
+  return (idx > -1 ? raw.slice(0, idx) : raw).toLowerCase();
+}
+
+function isTrustedHost(hostValue) {
+  const hostname = extractHostname(hostValue);
+  if (!hostname) return false;
+  const allowed = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0']);
+  const appUrl = String(process.env.APP_URL || '').trim();
+  if (appUrl) {
+    try {
+      const parsed = new URL(appUrl);
+      if (parsed.hostname) allowed.add(parsed.hostname.toLowerCase());
+    } catch {
+      // ignore malformed APP_URL
+    }
+  }
+  for (const extra of String(process.env.ALLOWED_HOSTS || '').split(',')) {
+    const cleaned = extractHostname(extra);
+    if (cleaned) allowed.add(cleaned);
+  }
+  if (allowed.has(hostname)) return true;
+  return TRUSTED_HOST_SUFFIXES.some((suffix) => hostname === suffix.slice(1) || hostname.endsWith(suffix));
+}
+
+function assertSafeOutboundUrl(rawUrl, allowedHosts) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('Blocked unsafe outbound URL.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!allowedHosts.has(hostname)) {
+    throw new Error('Blocked outbound host outside allowlist.');
+  }
+  return parsed.toString();
+}
+
+function parsePositiveInt(val) {
+  const s = String(val ?? '').trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function hasNullByte(val) {
+  if (typeof val === 'string') return val.includes('\0');
+  if (Array.isArray(val)) return val.some(hasNullByte);
+  if (val && typeof val === 'object') return Object.values(val).some(hasNullByte);
+  return false;
+}
+
+function isSameOrigin(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = req.headers.origin || req.headers.referer;
+  if (!origin) return false;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+// ---- Security & Static middleware ----
+app.disable('x-powered-by');
+app.use('/static', express.static(STATIC_DIR));
+app.use(express.json({ limit: '50mb' }));
+
+app.use((req, res, next) => {
+  res.locals.cspNonce = crypto.randomBytes(16).toString('base64url');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; " +
+      `script-src 'self' 'nonce-${res.locals.cspNonce}' https://cdn.jsdelivr.net https://www.youtube.com https://s.ytimg.com; ` +
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+      'font-src https://fonts.gstatic.com; ' +
+      "img-src 'self' data: blob: https://i.ytimg.com https://*.ytimg.com; " +
+      "frame-src 'self' blob: https://www.youtube.com https://www.youtube-nocookie.com; " +
+      "connect-src 'self'; object-src 'self' blob:; base-uri 'self'; form-action 'self'; " +
+      "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog"
+  );
+  if (!req.path.startsWith('/static/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
+  const hostHeader = String(req.headers.host || '');
+  if (!isTrustedHost(hostHeader)) {
+    return res.status(403).json({ error: 'Untrusted host header blocked.' });
+  }
+  const xfHost = String(req.headers['x-forwarded-host'] || '').trim();
+  if (xfHost && xfHost.split(',').some((h) => !isTrustedHost(h))) {
+    return res.status(403).json({ error: 'Untrusted forwarded host header blocked.' });
+  }
+  if (hasNullByte(req.originalUrl) || hasNullByte(req.query) || hasNullByte(req.body)) {
+    return res.status(400).json({ error: 'Invalid request parameters.' });
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !isSameOrigin(req)) {
+    return res.status(403).json({ error: 'Cross-site request blocked.' });
+  }
+  next();
+});
+
+const PUBLIC_PATHS = new Set(['/login', '/api/auth/login']);
+
+app.use((req, res, next) => {
+  if (PUBLIC_PATHS.has(req.path) || req.path.startsWith('/static/')) return next();
+  const user = currentUser(req, res);
+  if (!user) {
+    if (req.path.startsWith('/api/')) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    return res.redirect('/login');
+  }
+  req.authUser = user;
+  next();
+});
+
+function renderTemplate(filename, nonce) {
+  const filePath = path.join(TEMPLATES_DIR, filename);
+  let html = fs.readFileSync(filePath, 'utf8');
+  html = html.replace(/\{\{\s*url_for\(\s*['"]static['"]\s*,\s*filename=['"]([^'"]+)['"]\s*\)\s*\}\}/g, '/static/$1');
+  html = html.replace(/\{\{\s*csp_nonce\s*\}\}/g, nonce || '');
+  return html;
+}
+
+// ---- Page routes ----
+app.get('/login', (req, res) => {
+  if (currentUser(req, res)) return res.redirect('/');
+  res.type('html').send(renderTemplate('login.html', res.locals.cspNonce));
+});
+app.get('/', (req, res) => res.type('html').send(renderTemplate('index.html', res.locals.cspNonce)));
+app.get('/reports', (req, res) => res.type('html').send(renderTemplate('reports.html', res.locals.cspNonce)));
+app.get('/custom-charts', (req, res) => res.type('html').send(renderTemplate('custom_charts.html', res.locals.cspNonce)));
+app.get('/manual', (req, res) => res.type('html').send(renderTemplate('manual.html', res.locals.cspNonce)));
+app.get('/profile', (req, res) => res.type('html').send(renderTemplate('profile.html', res.locals.cspNonce)));
+
+// ---- Auth API ----
+app.post('/api/auth/login', async (req, res) => {
+  const password = req.body?.password;
+  const ip = clientIp(req);
+
+  if (typeof password !== 'string' || password.length < 1 || password.length > 128) {
+    return res.status(400).json({
+      error: 'Enter your password.',
+      fields: ['password'],
+      fieldErrors: { password: 'Password is required.' },
+    });
+  }
+
+  const wait = throttleWait('owner', ip);
+  if (wait) {
+    res.setHeader('Retry-After', String(wait));
+    return res.status(429).json({
+      error: `Too many attempts. Try again in ${wait} seconds.`,
+      fields: ['password'],
+      fieldErrors: { password: `Locked for ${wait} seconds.` },
+    });
+  }
+
+  if (verifyPbkdf2Hash(SINGLE_USER_PASSWORD_HASH, password)) {
+    clearLoginFailures('owner');
+    const now = Date.now() / 1000;
+    const sid = crypto.randomBytes(32).toString('base64url');
+    setSessionCookie(req, res, {
+      sid,
+      boot: SERVER_BOOT_ID,
+      uid: 'single:1',
+      username: SINGLE_USER_NAME,
+      email: '',
+      sv: 1,
+      loginAt: now,
+      lastSeen: now,
+    });
+    return res.json({ ok: true, username: SINGLE_USER_NAME });
+  }
+
+  recordLoginFailure('owner', ip);
+  await new Promise((r) => setTimeout(r, 250 + Math.random() * 250));
+  return res.status(401).json({
+    error: 'Incorrect password.',
+    fields: ['password'],
+    fieldErrors: { password: 'Incorrect password.' },
+  });
+});
+
+app.post('/api/auth/change-password', (req, res) => {
+  res.status(403).json({ error: 'Single-user fixed password mode is active.' });
+});
+
+app.get('/api/auth/security-alerts', (req, res) => res.json([]));
+app.post('/api/auth/security-alerts/clear', (req, res) => res.json({ ok: true }));
+
+app.post('/api/auth/logout', (req, res) => {
+  if (req.authUser?.sid) {
+    getDb().prepare('INSERT OR IGNORE INTO revoked_sessions (sid, revoked_at) VALUES (?, ?)').run(req.authUser.sid, Date.now() / 1000);
+  }
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.json({ username: req.authUser.username, email: '' });
+});
+
+// ---- Graph config & company colors ----
+function loadGraphConfig() {
+  const d = getDb();
+  const cfg = JSON.parse(JSON.stringify(DEFAULT_GRAPH_CONFIG));
+  const row = d.prepare('SELECT config_json FROM graph_preferences WHERE id = 1').get();
+  if (row?.config_json) {
+    try {
+      const saved = JSON.parse(row.config_json);
+      for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'textColor', 'lineWidth', 'showDataLabels', 'showGrid', 'legendPosition', 'updatedAt']) {
+        if (k in saved) cfg[k] = saved[k];
+      }
+      if (saved.chartColors && typeof saved.chartColors === 'object') Object.assign(cfg.chartColors, saved.chartColors);
+      if (saved.customTitles && typeof saved.customTitles === 'object') Object.assign(cfg.customTitles, saved.customTitles);
+      if (saved.chartTypes && typeof saved.chartTypes === 'object') Object.assign(cfg.chartTypes, saved.chartTypes);
+      if (Array.isArray(saved.customCharts)) cfg.customCharts = saved.customCharts;
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  const ccRows = d.prepare('SELECT id, company, color, note, icon, icon_data_url, updated_at FROM company_colors ORDER BY updated_at DESC').all();
+  cfg.companyColors = ccRows.map((r) => ({
+    id: r.id,
+    company: r.company,
+    color: r.color,
+    icon: r.icon || 'building',
+    iconDataUrl: r.icon_data_url || '',
+    note: r.note,
+    updatedAt: r.updated_at,
+  }));
+  return cfg;
+}
+
+function persistGraphConfig(patch) {
+  const current = loadGraphConfig();
+  for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'textColor', 'lineWidth', 'showDataLabels', 'showGrid', 'legendPosition']) {
+    if (k in patch) current[k] = patch[k];
+  }
+  if (patch.chartColors && typeof patch.chartColors === 'object') Object.assign(current.chartColors, patch.chartColors);
+  if (patch.customTitles && typeof patch.customTitles === 'object') Object.assign(current.customTitles, patch.customTitles);
+  if (patch.chartTypes && typeof patch.chartTypes === 'object') Object.assign(current.chartTypes, patch.chartTypes);
+  if (Array.isArray(patch.customCharts)) current.customCharts = patch.customCharts.slice(0, 20);
+  current.updatedAt = new Date().toISOString();
+  const toSave = { ...current };
+  delete toSave.companyColors;
+  getDb()
+    .prepare('INSERT INTO graph_preferences (id, config_json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json')
+    .run(JSON.stringify(toSave));
+  return loadGraphConfig();
+}
+
+function upsertCompanyColorRules(rules) {
+  const d = getDb();
+  const nowIso = new Date().toISOString();
+  const stmt = d.prepare(`
+    INSERT INTO company_colors (id, company, color, note, icon, icon_data_url, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      company=excluded.company, color=excluded.color, note=excluded.note,
+      icon=excluded.icon, icon_data_url=excluded.icon_data_url, updated_at=excluded.updated_at
+  `);
+  for (const rule of rules) {
+    const company = String(rule.company || '').trim();
+    const color = String(rule.color || '').trim();
+    if (!company || !color) continue;
+    const ruleId = company.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || `co_${Date.now()}`;
+    stmt.run(ruleId, company, color, String(rule.note || '').trim(), String(rule.icon || 'building').trim(), String(rule.iconDataUrl || '').trim(), nowIso);
+  }
+  return loadGraphConfig();
+}
+
+app.get('/api/graph-config', (req, res) => res.json(loadGraphConfig()));
+app.post('/api/graph-config', (req, res) => res.json(persistGraphConfig(req.body || {})));
+
+app.post('/api/company-colors', (req, res) => {
+  const body = req.body || {};
+  let rules = body.rules;
+  if (!Array.isArray(rules)) {
+    rules = body.company && body.color
+      ? [{ company: body.company, color: body.color, icon: body.icon || 'building', iconDataUrl: body.iconDataUrl || '', note: body.note || '' }]
+      : [];
+  }
+  res.json(upsertCompanyColorRules(rules));
+});
+
+app.delete('/api/company-colors/:id', (req, res) => {
+  getDb().prepare('DELETE FROM company_colors WHERE id = ?').run(req.params.id);
+  res.json(loadGraphConfig());
+});
+
+// ---- Profile & Personal Files ----
+app.get('/api/profile', (req, res) => {
+  const row = getDb().prepare('SELECT * FROM user_profile WHERE id = 1').get();
+  if (!row) {
+    return res.json({ fullName: '', role: '', department: '', employeeId: '', email: '', phone: '', notes: '', photoDataUrl: '', updatedAt: '' });
+  }
+  res.json({
+    fullName: row.full_name,
+    role: row.role,
+    department: row.department,
+    employeeId: row.employee_id,
+    email: row.email,
+    phone: row.phone,
+    notes: row.notes,
+    photoDataUrl: row.photo_data_url,
+    updatedAt: row.updated_at,
+  });
+});
+
+app.post('/api/profile', (req, res) => {
+  const data = req.body || {};
+  const updatedAt = new Date().toISOString();
+  getDb()
+    .prepare(`
+      INSERT INTO user_profile (id, full_name, role, department, employee_id, email, phone, notes, photo_data_url, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        full_name=excluded.full_name, role=excluded.role, department=excluded.department,
+        employee_id=excluded.employee_id, email=excluded.email, phone=excluded.phone,
+        notes=excluded.notes, photo_data_url=excluded.photo_data_url, updated_at=excluded.updated_at
+    `)
+    .run(
+      String(data.fullName || ''),
+      String(data.role || ''),
+      String(data.department || ''),
+      String(data.employeeId || ''),
+      String(data.email || ''),
+      String(data.phone || ''),
+      String(data.notes || ''),
+      String(data.photoDataUrl || ''),
+      updatedAt
+    );
+  res.json({ ...data, updatedAt });
+});
+
+// Clean binary-safe multipart/form-data parser
+function parseMultipart(req, maxBytes = 100 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const ct = req.headers['content-type'] || '';
+    const m = ct.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    if (!m) return reject(new Error('Missing multipart boundary'));
+    const boundary = `--${m[1] || m[2]}`;
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        req.destroy();
+        return reject(new Error('Upload exceeds 100 MB limit'));
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      const sep = Buffer.from(boundary, 'latin1');
+      const files = [];
+      let idx = buf.indexOf(sep);
+      while (idx !== -1) {
+        const nextIdx = buf.indexOf(sep, idx + sep.length);
+        if (nextIdx === -1) break;
+        let part = buf.subarray(idx + sep.length, nextIdx);
+        if (part.subarray(0, 2).toString('latin1') === '\r\n') part = part.subarray(2);
+        if (part.subarray(part.length - 2).toString('latin1') === '\r\n') part = part.subarray(0, part.length - 2);
+        const headerEnd = part.indexOf(Buffer.from('\r\n\r\n'));
+        if (headerEnd !== -1) {
+          const headStr = part.subarray(0, headerEnd).toString('utf8');
+          const body = part.subarray(headerEnd + 4);
+          const fnMatch = headStr.match(/filename="([^"]*)"/i);
+          const nameMatch = headStr.match(/name="([^"]*)"/i);
+          const typeMatch = headStr.match(/Content-Type:\s*([^\r\n]+)/i);
+          if (fnMatch) {
+            files.push({
+              fieldName: nameMatch ? nameMatch[1] : 'file',
+              filename: path.basename(fnMatch[1] || 'file'),
+              mimetype: typeMatch ? typeMatch[1].trim() : 'application/octet-stream',
+              buffer: body,
+            });
+          }
+        }
+        idx = nextIdx;
+      }
+      resolve(files);
+    });
+    req.on('error', reject);
+  });
+}
+
+app.get('/api/personal-files', (req, res) => {
+  const rows = getDb().prepare('SELECT id, name, mime_type, size, data_url, uploaded_at FROM personal_files ORDER BY id DESC').all();
+  res.json(rows.map((r) => ({ id: String(r.id), name: r.name, mimeType: r.mime_type, size: r.size, dataUrl: r.data_url, uploadedAt: r.uploaded_at })));
+});
+
+app.post('/api/personal-files', async (req, res) => {
+  try {
+    const files = await parseMultipart(req);
+    if (!files.length) return res.status(400).json({ error: 'No files uploaded' });
+    const uploadedAt = new Date().toISOString();
+    const stmt = getDb().prepare('INSERT INTO personal_files (name, mime_type, size, data_url, uploaded_at) VALUES (?, ?, ?, ?, ?)');
+    const saved = [];
+    for (const f of files) {
+      if (f.buffer.length > 20 * 1024 * 1024) {
+        return res.status(400).json({ error: `File '${f.filename}' exceeds 20 MB vault limit.` });
+      }
+      const dataUrl = `data:${f.mimetype};base64,${f.buffer.toString('base64')}`;
+      const info = stmt.run(f.filename, f.mimetype, f.buffer.length, dataUrl, uploadedAt);
+      saved.push({ id: String(info.lastInsertRowid), name: f.filename, mimeType: f.mimetype, size: f.buffer.length, dataUrl, uploadedAt });
+    }
+    res.status(201).json(saved);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/personal-files/:id', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid file ID' });
+  getDb().prepare('DELETE FROM personal_files WHERE id = ?').run(id);
+  res.json({ deleted: id });
+});
+
+// ---- Music player ----
+const YT_RE = /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/;
+app.get('/api/music/youtube-search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.json({ results: [] });
+  const m = q.match(YT_RE);
+  const directId = m ? m[1] : /^[A-Za-z0-9_-]{11}$/.test(q) ? q : null;
+  if (directId) {
+    let title = `YouTube Track (${directId})`;
+    let channel = 'YouTube';
+    let thumb = `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`;
+    try {
+      const safeUrl = assertSafeOutboundUrl(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${directId}`)}&format=json`,
+        new Set(['www.youtube.com'])
+      );
+      const oe = await fetch(safeUrl, { redirect: 'manual' });
+      if (oe.ok) {
+        const meta = await oe.json();
+        title = meta.title || title;
+        channel = meta.author_name || channel;
+        thumb = meta.thumbnail_url || thumb;
+      }
+    } catch {
+      // ignore
+    }
+    return res.json({ results: [{ videoId: directId, title, channel, duration: '', thumbnailUrl: thumb }] });
+  }
+  return res.json({ results: [] });
+});
+
+app.get('/api/music/tracks', (req, res) => {
+  const rows = getDb().prepare('SELECT id, video_id, title, channel, duration, thumbnail_url, added_at FROM music_tracks ORDER BY id DESC').all();
+  res.json(rows.map((r) => ({ id: r.id, videoId: r.video_id, title: r.title, channel: r.channel, duration: r.duration, thumbnailUrl: r.thumbnail_url, addedAt: r.added_at })));
+});
+
+app.post('/api/music/tracks', (req, res) => {
+  const body = req.body || {};
+  const vid = String(body.videoId || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(vid)) return res.status(400).json({ error: 'Valid 11-character YouTube video ID required.' });
+  const title = String(body.title || `YouTube Track (${vid})`).trim().slice(0, 200);
+  const channel = String(body.channel || 'YouTube').trim().slice(0, 120);
+  const duration = String(body.duration || '').trim().slice(0, 30);
+  const thumb = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+  const addedAt = new Date().toISOString();
+  getDb()
+    .prepare(`
+      INSERT INTO music_tracks (video_id, title, channel, duration, thumbnail_url, added_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, channel=excluded.channel, duration=excluded.duration, thumbnail_url=excluded.thumbnail_url, added_at=excluded.added_at
+    `)
+    .run(vid, title, channel, duration, thumb, addedAt);
+  const row = getDb().prepare('SELECT id, video_id, title, channel, duration, thumbnail_url, added_at FROM music_tracks WHERE video_id = ?').get(vid);
+  res.status(201).json({ id: row.id, videoId: row.video_id, title: row.title, channel: row.channel, duration: row.duration, thumbnailUrl: row.thumbnail_url, addedAt: row.added_at });
+});
+
+app.delete('/api/music/tracks/:id', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid track ID' });
+  getDb().prepare('DELETE FROM music_tracks WHERE id = ?').run(id);
+  res.json({ deleted: id });
+});
+
+// ---- Saved Graph Reports & Custom Charts ----
+app.get('/api/graph-reports', (req, res) => {
+  const rows = getDb().prepare('SELECT id, batch_id, batch_name, title, notes, config_json, summary_json, created_at FROM saved_graph_reports ORDER BY created_at DESC').all();
+  res.json(rows.map((r) => ({
+    id: r.id,
+    batchId: r.batch_id,
+    batchName: r.batch_name,
+    title: r.title,
+    notes: r.notes,
+    config: JSON.parse(r.config_json),
+    summarySnapshot: JSON.parse(r.summary_json),
+    createdAt: r.created_at,
+  })));
+});
+
+app.post('/api/graph-reports', (req, res) => {
+  const body = req.body || {};
+  const nowIso = new Date().toISOString();
+  const repId = `gr_${Date.now()}`;
+  const cfg = body.config || loadGraphConfig();
+  const summary = body.summarySnapshot || {};
+  getDb()
+    .prepare('INSERT INTO saved_graph_reports (id, batch_id, batch_name, title, notes, config_json, summary_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(repId, Number(body.batchId || 0), String(body.batchName || 'Workbook Report'), String(body.title || 'Customized Graph Report'), String(body.notes || ''), JSON.stringify(cfg), JSON.stringify(summary), nowIso);
+  res.status(201).json({ id: repId, batchId: Number(body.batchId || 0), batchName: String(body.batchName || 'Workbook Report'), title: String(body.title || 'Customized Graph Report'), notes: String(body.notes || ''), config: cfg, summarySnapshot: summary, createdAt: nowIso });
+});
+
+app.delete('/api/graph-reports/:id', (req, res) => {
+  getDb().prepare('DELETE FROM saved_graph_reports WHERE id = ?').run(req.params.id);
+  res.json({ deleted: req.params.id });
+});
+
+function serializeCustomChartRow(r) {
+  return {
+    id: r.id,
+    chartType: r.chart_type,
+    reportName: r.report_name,
+    notes: r.notes,
+    variables: JSON.parse(r.variables_json || '[]'),
+    entries: JSON.parse(r.entries_json || '[]'),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+app.get('/api/custom-charts', (req, res) => {
+  const rows = getDb().prepare('SELECT * FROM custom_charts ORDER BY updated_at DESC').all();
+  res.json(rows.map(serializeCustomChartRow));
+});
+
+function upsertCustomChart(chartId, body) {
+  const reportName = String(body.reportName || '').trim();
+  const rawType = String(body.chartType || 'bar');
+  const chartType = ['line', 'bar', 'horizontalBar', 'pie', 'doughnut'].includes(rawType) ? rawType : 'bar';
+  const variables = Array.isArray(body.variables) ? body.variables : [];
+  const entries = Array.isArray(body.entries) ? body.entries : [];
+  const nowIso = new Date().toISOString();
+  const d = getDb();
+  const existing = d.prepare('SELECT created_at FROM custom_charts WHERE id = ?').get(chartId);
+  const createdAt = existing ? existing.created_at : nowIso;
+  d.prepare(`
+    INSERT INTO custom_charts (id, chart_type, report_name, notes, variables_json, entries_json, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET chart_type=excluded.chart_type, report_name=excluded.report_name, notes=excluded.notes,
+      variables_json=excluded.variables_json, entries_json=excluded.entries_json, updated_at=excluded.updated_at
+  `).run(chartId, chartType, reportName, String(body.notes || ''), JSON.stringify(variables), JSON.stringify(entries), createdAt, nowIso);
+  return serializeCustomChartRow(d.prepare('SELECT * FROM custom_charts WHERE id = ?').get(chartId));
+}
+
+app.post('/api/custom-charts', (req, res) => {
+  const body = req.body || {};
+  if (!String(body.reportName || '').trim()) return res.status(400).json({ error: 'Report name is required.' });
+  const chartId = String(body.id || '').trim() || `cmc_${Date.now()}`;
+  res.status(201).json(upsertCustomChart(chartId, body));
+});
+
+app.put('/api/custom-charts/:id', (req, res) => {
+  const body = req.body || {};
+  if (!String(body.reportName || '').trim()) return res.status(400).json({ error: 'Report name is required.' });
+  res.json(upsertCustomChart(req.params.id, body));
+});
+
+app.delete('/api/custom-charts/:id', (req, res) => {
+  getDb().prepare('DELETE FROM custom_charts WHERE id = ?').run(req.params.id);
+  res.json({ deleted: req.params.id });
+});
+
+// ---- Workbook parsing, analytics & pivots ----
+function deserializeRows(rec) {
+  if (rec.rows_blob) {
+    return JSON.parse(zlib.inflateSync(Buffer.from(rec.rows_blob)).toString('utf8'));
+  }
+  return JSON.parse(rec.rows_json || '[]');
+}
+
+function serializeRows(rows) {
+  return zlib.deflateSync(Buffer.from(JSON.stringify(rows), 'utf8'), { level: 6 });
+}
+
+function classifyColumn(header, values) {
+  const h = header.trim().toLowerCase();
+  let category = 'step5_ageing_summary';
+  let isDate = false;
+  let isNumeric = false;
+  if (/^(area|status\s*2|request\s*age|elapsed\s*to\s*closure|date\s*today|priorit\s*based\s*sla|required\s*end\s*sla|sla\s*adherence|due\s*date)$/.test(h)) {
+    category = 'step1_sla_timing';
+    if (/^(request\s*age|elapsed\s*to\s*closure|priorit\s*based\s*sla|required\s*end\s*sla)$/.test(h)) isNumeric = true;
+    if (/^(date\s*today|due\s*date)$/.test(h)) isDate = true;
+  } else if (/^(sort\s*field|main\s*workctr|planner\s*group|notifictn\s*type|coding\s*code\s*txt|priority)$|(sort\s*field|work\s*ctr|workcenter|planner\s*group|notifictn|coding\s*code|^priority$)/.test(h)) {
+    category = 'step2_work_priority';
+  } else if (/^(notif\.?\s*date|completn\s*date|completion\s*date|notification|description)$/.test(h)) {
+    category = 'step3_notif_details';
+    if (h.includes('date')) isDate = true;
+  } else if (/^(system\s*status|user\s*status|equipment|description2|created\s*by|reported\s*by|partner\s*resp\.?|descempl\.?\s*resp\.?)$|(system\s*status|user\s*status|equipment|description\s*2|created\s*by|reported\s*by|partner\s*resp|descempl)/.test(h)) {
+    category = 'step4_equip_personnel';
+  } else if (/(lead\s*time|sla\s*due\s*date|procurement|incomplete|sla\s*status|prf\s*age|prf\s*description|age\s*difference|ageing|aging|column1|^year2?$|^month$)/.test(h)) {
+    category = 'step5_ageing_summary';
+    if (/(lead\s*time|sla\s*due\s*date|prf\s*age|age\s*difference|^year2?$|^month$)/.test(h)) isNumeric = true;
+  }
+  const nonNull = values.filter((v) => v !== null && String(v).trim() !== '').slice(0, 200);
+  if (!isNumeric && !isDate && nonNull.length) {
+    const numCnt = nonNull.filter((v) => typeof v === 'number' || /^-?\d+(\.\d+)?$/.test(String(v).trim())).length;
+    if (numCnt / nonNull.length >= 0.75 && !/(notification|equipment|sort\s*field|due\s*date)/.test(h)) isNumeric = true;
+  }
+  return { category, categoryLabel: CATEGORY_DEFINITIONS[category], isNumeric, isDate };
+}
+
+function cleanCellValue(val, headerLower) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return String(val);
+  if (/^due\s*date$/.test(headerLower)) {
+    const s = String(val).trim();
+    return s === '0' ? '00000000' : s || null;
+  }
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const snapped = new Date(val.getTime() + 12 * 3600 * 1000);
+    return `${snapped.getUTCMonth() + 1}/${snapped.getUTCDate()}/${snapped.getUTCFullYear()}`;
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return null;
+    const num = Number.isInteger(val) ? val : Math.round(val * 100) / 100;
+    if (/(notif\.?\s*date|completn\s*date|completion\s*date|date\s*today)/.test(headerLower) && num > 20000 && num < 80000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + Math.trunc(num) * 86400000);
+      return `${dt.getUTCMonth() + 1}/${dt.getUTCDate()}/${dt.getUTCFullYear()}`;
+    }
+    return num;
+  }
+  const text = String(val).trim();
+  return text === '' ? null : text;
+}
+
+function parseWorkbookBuffer(buffer, filename) {
+  const wb = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+  if (!wb.SheetNames.length) throw new Error('The uploaded workbook contains no sheets.');
+  let sheetName = wb.SheetNames.find((n) => PREFERRED_SHEET_NAMES.has(n.trim().toLowerCase())) || wb.SheetNames[0];
+  const ws = wb.Sheets[sheetName];
+  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+  if (!aoa.length) throw new Error('Uploaded sheet must include a header row and at least one data row.');
+  let headerIdx = aoa.findIndex((r) => Array.isArray(r) && r.filter((c) => c !== null && String(c).trim() !== '').length >= 2);
+  if (headerIdx < 0) headerIdx = aoa.findIndex((r) => Array.isArray(r) && r.some((c) => c !== null && String(c).trim() !== ''));
+  if (headerIdx < 0) throw new Error('Uploaded sheet must include a header row and at least one data row.');
+
+  const headerList = [...aoa[headerIdx]];
+  while (headerList.length > 1 && (headerList[headerList.length - 1] === null || String(headerList[headerList.length - 1]).trim() === '')) {
+    headerList.pop();
+  }
+  const rawHeaders = headerList.map((h, i) => (h !== null && String(h).trim() !== '' ? String(h).trim() : `Column ${i + 1}`));
+  const used = new Set();
+  const keys = rawHeaders.map((h, i) => {
+    const base = h.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || `col_${i + 1}`;
+    let k = base;
+    let sfx = 2;
+    while (used.has(k)) {
+      k = `${base}_${sfx++}`;
+    }
+    used.add(k);
+    return k;
+  });
+  const hLowers = rawHeaders.map((h) => h.toLowerCase());
+  const rows = [];
+  for (let r = headerIdx + 1; r < aoa.length; r++) {
+    const rowVals = aoa[r];
+    if (!Array.isArray(rowVals)) continue;
+    const cells = {};
+    let hasVal = false;
+    for (let c = 0; c < rawHeaders.length; c++) {
+      const cleaned = cleanCellValue(rowVals[c], hLowers[c]);
+      cells[keys[c]] = cleaned;
+      if (cleaned !== null) hasVal = true;
+    }
+    if (hasVal) rows.push({ rowIndex: rows.length + 1, cells });
+  }
+  if (!rows.length) throw new Error('No populated data rows were found in the uploaded sheet.');
+  const columns = keys.map((k, idx) => {
+    const nonEmpty = rows.map((r) => r.cells[k]).filter((v) => v !== null);
+    const meta = classifyColumn(rawHeaders[idx], nonEmpty.slice(0, 200));
+    return {
+      key: k,
+      label: rawHeaders[idx],
+      category: meta.category,
+      categoryLabel: meta.categoryLabel,
+      isNumeric: meta.isNumeric,
+      isDate: meta.isDate,
+      nonEmptyCount: nonEmpty.length,
+      uniqueCount: new Set(nonEmpty.slice(0, 5000).map(String)).size,
+    };
+  });
+  return { fileName: filename, sheetName, rowCount: rows.length, columnCount: columns.length, columns, rows };
+}
+
+function findColKey(columns, patterns) {
+  for (const pat of patterns) {
+    for (const c of columns) {
+      if (pat.test(c.label.trim().toLowerCase())) return c.key;
+    }
+  }
+  return null;
+}
+
+function resolveKeys(columns) {
+  return {
+    workcenter: findColKey(columns, [/^main\s*workctr$/, /work\s*ctr/, /dept|department|category|group/]),
+    priority: findColKey(columns, [/^priority$/, /priorit/]),
+    sla_status: findColKey(columns, [/^sla\s*status$/, /sla\s*adherence/, /^sla$/]),
+    status2: findColKey(columns, [/^status\s*2$/, /^status$/, /^user\s*status$/]),
+    ageing: findColKey(columns, [/^ageing$/, /^aging$/]),
+    planner: findColKey(columns, [/^planner\s*group$/, /planner/]),
+    coding: findColKey(columns, [/^coding\s*code\s*txt$/, /coding/, /^notifictn\s*type$/]),
+    area: findColKey(columns, [/^area$/, /region|site/]),
+    elapsed: findColKey(columns, [/^elapsed\s*to\s*closure$/, /elapsed/, /lead\s*time/]),
+    request_age: findColKey(columns, [/^request\s*age$/, /^prf\s*age$/]),
+    notif_date: findColKey(columns, [/^notif\.?\s*date$/, /^notification\s*date$/, /created\s*on|created\s*date|date\s*created/, /^(report|order|posting|request|start)\s*date$/, /created/, /^date$/]),
+    completn_date: findColKey(columns, [/^completn\.?\s*date$/, /completion\s*date|closed\s*date|finish.*date|end\s*date/]),
+    year: findColKey(columns, [/^year$/, /^year2$/]),
+    month: findColKey(columns, [/^month$/]),
+    notification: findColKey(columns, [/^notification$/, /^id$/]),
+    description: findColKey(columns, [/^description$/, /^description2$/]),
+    created_by: findColKey(columns, [/^created\s*by$/]),
+    company: findColKey(columns, [/(company|client|vendor|contractor|supplier|customer|entity|org)/, /^area$/, /^main\s*workctr$/]),
+  };
+}
+
+function toNum(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  const n = Number(String(v).replace(/,/g, '').trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTH_MAP = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+function makeValidUtcDate(yr, mo, dy) {
+  if (!Number.isInteger(yr) || yr < 1990 || yr > 2100) return null;
+  if (!Number.isInteger(mo) || mo < 1 || mo > 12) return null;
+  if (!Number.isInteger(dy) || dy < 1 || dy > 31) return null;
+  const dt = new Date(Date.UTC(yr, mo - 1, dy));
+  if (dt.getUTCFullYear() !== yr || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== dy) return null;
+  return dt;
+}
+
+function parseFlexibleDate(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number' && v > 20000 && v < 80000) {
+    const dt = new Date(Date.UTC(1899, 11, 30) + Math.trunc(v) * 86400000);
+    return dt.getUTCFullYear() >= 1990 && dt.getUTCFullYear() <= 2100 ? dt : null;
+  }
+  const s = String(v).trim();
+  if (!s || s === '00000000') return null;
+  if (/^\d{8}$/.test(s)) {
+    return makeValidUtcDate(+s.slice(0, 4), +s.slice(4, 6), +s.slice(6, 8));
+  }
+  const mIso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (mIso) {
+    return makeValidUtcDate(+mIso[1], +mIso[2], +mIso[3]);
+  }
+  const mDot = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/);
+  if (mDot) {
+    const yr = mDot[3].length === 2 ? 2000 + +mDot[3] : +mDot[3];
+    const p1 = +mDot[1];
+    const p2 = +mDot[2];
+    if (p2 > 12 && p1 <= 12) return makeValidUtcDate(yr, p1, p2);
+    return makeValidUtcDate(yr, p2, p1);
+  }
+  const mSlash = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/);
+  if (mSlash) {
+    const yr = mSlash[3].length === 2 ? 2000 + +mSlash[3] : +mSlash[3];
+    const p1 = +mSlash[1];
+    const p2 = +mSlash[2];
+    if (p1 > 12 && p2 <= 12) return makeValidUtcDate(yr, p2, p1);
+    return makeValidUtcDate(yr, p1, p2);
+  }
+  const mText = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3,9})[-\s,](\d{2,4})/);
+  if (mText) {
+    const mo = MONTH_MAP[mText[2].toLowerCase()];
+    const yr = mText[3].length === 2 ? 2000 + +mText[3] : +mText[3];
+    if (mo) return makeValidUtcDate(yr, mo, +mText[1]);
+  }
+  return null;
+}
+
+function getIsoWeekInfo(dt) {
+  const tmp = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate()));
+  const dayNum = tmp.getUTCDay() || 7;
+  const monday = new Date(tmp.getTime() - (dayNum - 1) * 86400000);
+  tmp.setUTCDate(tmp.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(tmp.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((tmp - yearStart) / 86400000 + 1) / 7);
+  return { isoYear: tmp.getUTCFullYear(), isoWeek: weekNo, monday };
+}
+
+function classifyOutcome(cells, keys) {
+  const st = keys.status2 ? String(cells[keys.status2] || '').trim().toLowerCase() : '';
+  const sla = keys.sla_status ? String(cells[keys.sla_status] || '').trim().toLowerCase() : '';
+  const isClosed =
+    st.includes('closed') ||
+    st.includes('comp') ||
+    st.includes('done') ||
+    st.includes('clsd') ||
+    st.includes('teco') ||
+    Boolean(keys.completn_date && cells[keys.completn_date]);
+  const isZeroPct = /^0(\.0+)?%$/.test(sla);
+  const isOverdue =
+    isZeroPct ||
+    sla.includes('overdue') ||
+    sla.includes('breach') ||
+    sla.includes('late') ||
+    sla.includes('beyond') ||
+    sla.includes('miss') ||
+    sla.includes('delay') ||
+    sla.includes('exceed') ||
+    sla.includes('fail');
+  const isOnTime =
+    !isOverdue &&
+    !['', 'n/a', 'na', 'none', 'null', '-', 'open', 'pending'].includes(sla) &&
+    (sla.includes('on time') ||
+      sla.includes('on-time') ||
+      sla.includes('ontime') ||
+      sla.includes('met') ||
+      sla.includes('adher') ||
+      sla.includes('within') ||
+      sla.includes('pass') ||
+      sla.includes('ok') ||
+      sla.includes('complian') ||
+      sla.includes('%') ||
+      /^\d+\s*-\s*\d+/.test(sla));
+  return [isClosed, isOverdue, isOnTime];
+}
+
+function cellText(v) {
+  return v === null || v === undefined ? '' : String(v).trim();
+}
+
+function applyFiltersAndSort(columns, rows, qObj) {
+  const keys = resolveKeys(columns);
+  const q = String(qObj.q || '').trim().toLowerCase().slice(0, 200);
+  const qTerms = q ? q.split(/\s+/) : [];
+  const qcol = String(qObj.qcol || 'ALL').trim();
+  const qmode = qObj.qmode === 'exact' ? 'exact' : 'contains';
+  let colFilters = {};
+  if (qObj.filters) {
+    try {
+      const parsed = JSON.parse(String(qObj.filters));
+      const valid = new Set(columns.map((c) => c.key));
+      for (const [k, vals] of Object.entries(parsed).slice(0, MAX_FILTER_COLS)) {
+        if (valid.has(k) && Array.isArray(vals) && vals.length) colFilters[k] = new Set(vals.slice(0, MAX_FILTER_VALUES).map(String));
+      }
+    } catch {
+      colFilters = {};
+    }
+  }
+  const matched = rows.filter((r) => {
+    const c = r.cells;
+    for (const [fk, allowed] of Object.entries(colFilters)) {
+      const txt = cellText(c[fk]);
+      if (!allowed.has(txt === '' ? BLANK_TOKEN : txt)) return false;
+    }
+    if (q) {
+      if (qcol !== 'ALL') {
+        const txt = cellText(c[qcol]).toLowerCase();
+        if (qmode === 'exact' ? txt !== q : !qTerms.every((t) => txt.includes(t))) return false;
+      } else {
+        const vals = Object.values(c).map((v) => cellText(v).toLowerCase());
+        if (qmode === 'exact' ? !vals.some((v) => v === q) : !qTerms.every((t) => vals.join(' ').includes(t))) return false;
+      }
+    }
+    return true;
+  });
+  return [matched, ''];
+}
+
+function buildPivot(rows, rowKey, colKey, keys, rowLabel, colLabel, metricMode = 'count') {
+  const isAvg = metricMode !== 'count';
+  const metricLabel = metricMode === 'count' ? 'Count' : metricMode === 'avgElapsed' ? 'Avg Elapsed (d)' : 'Avg Request Age (d)';
+  if (!rowKey || !rows.length) {
+    return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues: isAvg ? ['Total'] : [], rows: [], colTotals: {}, grandTotal: 0 };
+  }
+  const colFreq = new Map();
+  const grouped = new Map();
+  for (const r of rows) {
+    const cells = r.cells;
+    const rv = String(cells[rowKey] || '(Blank)').trim() || '(Blank)';
+    const cv = colKey ? String(cells[colKey] || '(Blank)').trim() || '(Blank)' : 'Total';
+    colFreq.set(cv, (colFreq.get(cv) || 0) + 1);
+    if (!grouped.has(rv)) grouped.set(rv, { counts: {}, total: 0, overdue: 0, elSum: 0, elCnt: 0 });
+    const g = grouped.get(rv);
+    g.counts[cv] = (g.counts[cv] || 0) + 1;
+    g.total += 1;
+    const [, isOv] = classifyOutcome(cells, keys);
+    if (isOv) g.overdue += 1;
+    const el = keys.elapsed ? toNum(cells[keys.elapsed]) : null;
+    if (el !== null) {
+      g.elSum += el;
+      g.elCnt += 1;
+    }
+  }
+  const sortedCols = [...colFreq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => k).slice(0, 8);
+  const colTotals = Object.fromEntries(sortedCols.map((c) => [c, 0]));
+  const pivotRows = [...grouped.entries()]
+    .sort((a, b) => b[1].total - a[1].total)
+    .slice(0, 40)
+    .map(([rv, g]) => {
+      const rowCells = {};
+      for (const cv of sortedCols) {
+        rowCells[cv] = g.counts[cv] || 0;
+        colTotals[cv] += rowCells[cv];
+      }
+      return {
+        rowValue: rv,
+        cells: rowCells,
+        total: g.total,
+        sharePct: rows.length ? Math.round((g.total / rows.length) * 1000) / 10 : 0,
+        overdueCount: g.overdue,
+        overdueRate: g.total ? Math.round((g.overdue / g.total) * 1000) / 10 : 0,
+        avgElapsed: g.elCnt ? Math.round((g.elSum / g.elCnt) * 10) / 10 : 0,
+      };
+    });
+  return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues: sortedCols, rows: pivotRows, colTotals, grandTotal: rows.length };
+}
+
+function extractRowDate(cells, keys) {
+  let dt = keys.notif_date ? parseFlexibleDate(cells[keys.notif_date]) : null;
+  if (!dt && keys.completn_date) dt = parseFlexibleDate(cells[keys.completn_date]);
+  if (!dt && keys.year && keys.month) {
+    const yv = toNum(cells[keys.year]);
+    const mv = toNum(cells[keys.month]);
+    if (yv && mv && yv >= 1990 && yv <= 2100 && mv >= 1 && mv <= 12) {
+      dt = makeValidUtcDate(Math.trunc(yv), Math.trunc(mv), 1);
+    }
+  }
+  return dt;
+}
+
+function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRows = null) {
+  const keys = resolveKeys(columns);
+  const yearSet = new Set();
+  for (const r of allRows) {
+    const dt = extractRowDate(r.cells, keys);
+    if (dt) {
+      yearSet.add(String(dt.getUTCFullYear()));
+    } else if (keys.year && r.cells[keys.year]) {
+      const yStr = String(r.cells[keys.year]).trim();
+      if (/^(19|20)\d{2}$/.test(yStr)) yearSet.add(yStr);
+    }
+  }
+  const availableYears = [...yearSet].sort((a, b) => b.localeCompare(a));
+
+  const rows = yearFilter === 'ALL'
+    ? allRows
+    : allRows.filter((r) => {
+        const dt = extractRowDate(r.cells, keys);
+        if (dt) return String(dt.getUTCFullYear()) === yearFilter;
+        if (keys.year && r.cells[keys.year]) return String(r.cells[keys.year]).trim() === yearFilter;
+        return false;
+      });
+
+  let closedCount = 0;
+  let overdueCount = 0;
+  let onTimeCount = 0;
+  let elSum = 0;
+  let elCnt = 0;
+  let openAgeSum = 0;
+  let openAgeCnt = 0;
+  let allAgeSum = 0;
+  let allAgeCnt = 0;
+
+  const daily = new Map();
+  const weekly = new Map();
+  const monthly = new Map();
+  const wcBars = new Map();
+  const companyBars = new Map();
+  const compKey = keys.company || keys.workcenter || keys.area;
+  const multiYear = availableYears.length > 1 && yearFilter === 'ALL';
+  const nowUtc = Date.now();
+
+  for (const r of rows) {
+    const c = r.cells;
+    const [isClosed, isOv, isOn] = classifyOutcome(c, keys);
+    if (isClosed) closedCount++;
+    if (isOv) overdueCount++;
+    else if (isOn) onTimeCount++;
+
+    let el = keys.elapsed ? toNum(c[keys.elapsed]) : null;
+    if (el !== null && (el < 0 || el > 3650)) el = null;
+    if (el === null && isClosed && keys.notif_date && keys.completn_date) {
+      const nd = parseFlexibleDate(c[keys.notif_date]);
+      const cd = parseFlexibleDate(c[keys.completn_date]);
+      if (nd && cd) {
+        const diff = (cd.getTime() - nd.getTime()) / 86400000;
+        if (diff >= 0 && diff <= 3650) el = diff;
+      }
+    }
+    if (el !== null) {
+      elSum += el;
+      elCnt++;
+    }
+
+    let age = keys.request_age ? toNum(c[keys.request_age]) : null;
+    if (age !== null && (age < 0 || age > 3650)) age = null;
+    if (!isClosed) {
+      if (age === null && keys.notif_date) {
+        const nd = parseFlexibleDate(c[keys.notif_date]);
+        if (nd) {
+          const diff = (nowUtc - nd.getTime()) / 86400000;
+          if (diff >= 0 && diff <= 3650) age = diff;
+        }
+      }
+      if (age !== null) {
+        openAgeSum += age;
+        openAgeCnt++;
+      }
+    } else if (age !== null && age <= 1500) {
+      allAgeSum += age;
+      allAgeCnt++;
+    }
+
+    if (keys.workcenter) {
+      const w = String(c[keys.workcenter] || '(Blank)').trim() || '(Blank)';
+      if (!wcBars.has(w)) wcBars.set(w, { total: 0, onTime: 0, overdue: 0, other: 0 });
+      const b = wcBars.get(w);
+      b.total++;
+      if (isOv) b.overdue++;
+      else if (isOn) b.onTime++;
+      else b.other++;
+    }
+
+    if (compKey) {
+      const compName = String(c[compKey] || '(Blank)').trim() || '(Blank)';
+      if (!companyBars.has(compName)) companyBars.set(compName, { total: 0, onTime: 0, overdue: 0, other: 0 });
+      const cb = companyBars.get(compName);
+      cb.total++;
+      if (isOv) cb.overdue++;
+      else if (isOn) cb.onTime++;
+      else cb.other++;
+    }
+
+    const dt = extractRowDate(c, keys);
+    if (dt) {
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth();
+      const d = dt.getUTCDate();
+      const dKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const dLabel = multiYear ? `${MONTH_ABBR[m]} ${String(d).padStart(2, '0')}, '${String(y).slice(-2)}` : `${MONTH_ABBR[m]} ${String(d).padStart(2, '0')}`;
+      if (!daily.has(dKey)) daily.set(dKey, { label: dLabel, total: 0, closed: 0, overdue: 0, onTime: 0, elSum: 0, elCnt: 0 });
+      const de = daily.get(dKey);
+      de.total++;
+      if (isClosed) de.closed++;
+      if (isOv) de.overdue++;
+      else if (isOn) de.onTime++;
+      if (el !== null) {
+        de.elSum += el;
+        de.elCnt++;
+      }
+
+      const mKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+      const mLabel = `${MONTH_ABBR[m]} ${y}`;
+      if (!monthly.has(mKey)) monthly.set(mKey, { label: mLabel, total: 0, closed: 0, overdue: 0, onTime: 0, elSum: 0, elCnt: 0 });
+      const me = monthly.get(mKey);
+      me.total++;
+      if (isClosed) me.closed++;
+      if (isOv) me.overdue++;
+      else if (isOn) me.onTime++;
+      if (el !== null) {
+        me.elSum += el;
+        me.elCnt++;
+      }
+
+      const { isoYear, isoWeek, monday } = getIsoWeekInfo(dt);
+      const wKey = `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+      const monAbbr = MONTH_ABBR[monday.getUTCMonth()];
+      const monDay = String(monday.getUTCDate()).padStart(2, '0');
+      const wLabel = multiYear ? `W${String(isoWeek).padStart(2, '0')} '${String(isoYear).slice(-2)} (${monAbbr} ${monDay})` : `W${String(isoWeek).padStart(2, '0')} (${monAbbr} ${monDay})`;
+      if (!weekly.has(wKey)) weekly.set(wKey, { label: wLabel, total: 0, closed: 0, overdue: 0, onTime: 0, elSum: 0, elCnt: 0 });
+      const we = weekly.get(wKey);
+      we.total++;
+      if (isClosed) we.closed++;
+      if (isOv) we.overdue++;
+      else if (isOn) we.onTime++;
+      if (el !== null) {
+        we.elSum += el;
+        we.elCnt++;
+      }
+    }
+  }
+
+  function finalizeSeries(bucket) {
+    return [...bucket.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([key, v]) => {
+        const denom = v.onTime + v.overdue;
+        return {
+          key,
+          label: v.label,
+          total: v.total,
+          closed: v.closed,
+          overdue: v.overdue,
+          onTime: v.onTime,
+          slaCompliancePct: denom ? Math.round((v.onTime / denom) * 1000) / 10 : 0,
+          avgElapsed: v.elCnt ? Math.round((v.elSum / v.elCnt) * 10) / 10 : 0,
+        };
+      });
+  }
+
+  const slaDenom = onTimeCount + overdueCount;
+  const wcBarsList = [...wcBars.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 12).map(([name, v]) => ({
+    name,
+    ...v,
+    compliancePct: v.onTime + v.overdue ? Math.round((v.onTime / (v.onTime + v.overdue)) * 1000) / 10 : 0,
+  }));
+  const companyBarsList = [...companyBars.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 12).map(([name, v]) => ({
+    name,
+    ...v,
+    compliancePct: v.onTime + v.overdue ? Math.round((v.onTime / (v.onTime + v.overdue)) * 1000) / 10 : 0,
+  }));
+  const compColLabel = columns.find((c) => c.key === compKey)?.label || 'Company / Entity';
+  const openCount = rows.length - closedCount;
+  const computedAvgAge =
+    openAgeCnt > 0
+      ? Math.round((openAgeSum / openAgeCnt) * 10) / 10
+      : openCount === 0
+      ? allAgeCnt > 0
+        ? Math.round((allAgeSum / allAgeCnt) * 10) / 10
+        : elCnt > 0
+        ? Math.round((elSum / elCnt) * 10) / 10
+        : 0
+      : 0;
+
+  return {
+    totalRows: totalWorkbookRows ?? allRows.length,
+    filteredRows: rows.length,
+    closedCount,
+    openCount,
+    overdueCount,
+    onTimeCount,
+    slaCompliancePct: slaDenom ? Math.round((onTimeCount / slaDenom) * 1000) / 10 : 0,
+    avgElapsedDays: elCnt ? Math.round((elSum / elCnt) * 10) / 10 : 0,
+    avgRequestAge: computedAvgAge,
+    availableYears,
+    dailySeries: finalizeSeries(daily),
+    monthlySeries: finalizeSeries(monthly),
+    weeklySeries: finalizeSeries(weekly),
+    workCenterBars: wcBarsList,
+    companyBreakdown: companyBarsList,
+    companyColumnLabel: compColLabel,
+    workCenterPivot: buildPivot(rows, keys.workcenter, keys.sla_status, keys, 'Main WorkCtr', 'SLA Status'),
+    prioritySlaPivot: buildPivot(rows, keys.priority, keys.sla_status, keys, 'Priority', 'SLA Status'),
+    priorityAgeingPivot: buildPivot(rows, keys.priority, keys.ageing, keys, 'Priority', 'Ageing'),
+    plannerCodingPivot: buildPivot(rows, keys.planner, keys.coding, keys, 'Planner group', 'Coding code txt'),
+  };
+}
+
+// ---- Dashboard & Batch routes ----
+app.get('/api/dashboard', (req, res) => {
+  const records = getDb().prepare('SELECT * FROM report_batches WHERE is_confirmed = 1 ORDER BY id DESC').all();
+  const seen = new Set();
+  const unique = [];
+  for (const r of records) {
+    const sig = `${r.file_name.trim().toLowerCase()}|${r.sheet_name.trim().toLowerCase()}|${r.row_count}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    unique.push(r);
+  }
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const weekCutoff = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+  const monthCutoff = new Date(now.getTime() - 29 * 86400000).toISOString().slice(0, 10);
+  const todayBatches = unique.filter((r) => r.uploaded_at.slice(0, 10) === todayStr);
+  const weekBatches = unique.filter((r) => r.uploaded_at.slice(0, 10) >= weekCutoff);
+  const monthBatches = unique.filter((r) => r.uploaded_at.slice(0, 10) >= monthCutoff);
+
+  const allSummary = { total: 0, closed: 0, open: 0, onTime: 0, overdue: 0 };
+  const batchComparisons = [];
+  unique.forEach((r, idx) => {
+    const cols = JSON.parse(r.columns_json);
+    const keys = resolveKeys(cols);
+    const rows = deserializeRows(r);
+    let cl = 0;
+    let ov = 0;
+    let on = 0;
+    for (const item of rows) {
+      const [c, o, ot] = classifyOutcome(item.cells, keys);
+      if (c) cl++;
+      if (o) ov++;
+      else if (ot) on++;
+    }
+    const op = Math.max(0, r.row_count - cl);
+    allSummary.total += r.row_count;
+    allSummary.closed += cl;
+    allSummary.open += op;
+    allSummary.onTime += on;
+    allSummary.overdue += ov;
+    if (idx < 10) {
+      batchComparisons.push({ id: r.id, name: path.parse(r.file_name).name, total: r.row_count, closed: cl, open: op, onTime: on, overdue: ov });
+    }
+  });
+
+  res.json({
+    todayCount: todayBatches.length,
+    todayRows: todayBatches.reduce((s, r) => s + r.row_count, 0),
+    weekCount: weekBatches.length,
+    weekRows: weekBatches.reduce((s, r) => s + r.row_count, 0),
+    monthCount: monthBatches.length,
+    monthRows: monthBatches.reduce((s, r) => s + r.row_count, 0),
+    allSummary,
+    batchComparisons,
+    recentBatches: unique.slice(0, 50).map((r) => ({
+      id: r.id,
+      fileName: r.file_name,
+      sheetName: r.sheet_name,
+      uploadedAt: r.uploaded_at,
+      rowCount: r.row_count,
+      columnCount: r.column_count,
+    })),
+  });
+});
+
+app.get('/api/batches/diff', (req, res) => {
+  const baseId = Number(req.query.base || 0);
+  const targetId = Number(req.query.target || 0);
+  if (!baseId || !targetId) return res.status(400).json({ error: 'Both base and target batch IDs are required.' });
+  const d = getDb();
+  const baseRec = d.prepare('SELECT * FROM report_batches WHERE id = ?').get(baseId);
+  const targRec = d.prepare('SELECT * FROM report_batches WHERE id = ?').get(targetId);
+  if (!baseRec || !targRec) return res.status(404).json({ error: 'Selected batch not found.' });
+
+  const baseCols = JSON.parse(baseRec.columns_json);
+  const targCols = JSON.parse(targRec.columns_json);
+  const baseRows = deserializeRows(baseRec);
+  const targRows = deserializeRows(targRec);
+  const baseAn = computeAnalytics(baseCols, baseRows, 'ALL');
+  const targAn = computeAnalytics(targCols, targRows, 'ALL');
+  const baseKeys = resolveKeys(baseCols);
+  const targKeys = resolveKeys(targCols);
+  const hasNotif = Boolean(baseKeys.notification && targKeys.notification);
+  let added = 0;
+  let removed = 0;
+  let newlyClosed = 0;
+  let newlyOverdue = 0;
+  let unchanged = 0;
+  if (hasNotif) {
+    const baseMap = new Map();
+    for (const r of baseRows) {
+      const nid = String(r.cells[baseKeys.notification] || '').trim();
+      if (!nid) continue;
+      const [c, ov] = classifyOutcome(r.cells, baseKeys);
+      baseMap.set(nid, [c, ov]);
+    }
+    const seen = new Set();
+    for (const r of targRows) {
+      const nid = String(r.cells[targKeys.notification] || '').trim();
+      if (!nid) continue;
+      seen.add(nid);
+      const [c, ov] = classifyOutcome(r.cells, targKeys);
+      const prev = baseMap.get(nid);
+      if (!prev) added++;
+      else {
+        if (!prev[0] && c) newlyClosed++;
+        if (!prev[1] && ov) newlyOverdue++;
+        if (prev[0] === c && prev[1] === ov) unchanged++;
+      }
+    }
+    for (const nid of baseMap.keys()) if (!seen.has(nid)) removed++;
+  }
+
+  const baseWc = Object.fromEntries(baseAn.workCenterBars.map((w) => [w.name, w]));
+  const targWc = Object.fromEntries(targAn.workCenterBars.map((w) => [w.name, w]));
+  const wcNames = [...new Set([...Object.keys(baseWc), ...Object.keys(targWc)])].slice(0, 12);
+  const workCenterDiffs = wcNames.map((name) => {
+    const b = baseWc[name] || {};
+    const t = targWc[name] || {};
+    return {
+      name,
+      baselineTotal: b.total || 0,
+      targetTotal: t.total || 0,
+      deltaTotal: (t.total || 0) - (b.total || 0),
+      baselineOverdue: b.overdue || 0,
+      targetOverdue: t.overdue || 0,
+      deltaOverdue: (t.overdue || 0) - (b.overdue || 0),
+      baselineCompliancePct: b.compliancePct || 0,
+      targetCompliancePct: t.compliancePct || 0,
+      deltaCompliancePct: Math.round(((t.compliancePct || 0) - (b.compliancePct || 0)) * 10) / 10,
+    };
+  });
+
+  res.json({
+    baselineFileName: baseRec.file_name,
+    targetFileName: targRec.file_name,
+    baselineTotal: baseAn.totalRows,
+    targetTotal: targAn.totalRows,
+    deltaTotal: targAn.totalRows - baseAn.totalRows,
+    baselineClosed: baseAn.closedCount,
+    targetClosed: targAn.closedCount,
+    deltaClosed: targAn.closedCount - baseAn.closedCount,
+    baselineOpen: baseAn.openCount,
+    targetOpen: targAn.openCount,
+    deltaOpen: targAn.openCount - baseAn.openCount,
+    baselineOverdue: baseAn.overdueCount,
+    targetOverdue: targAn.overdueCount,
+    deltaOverdue: targAn.overdueCount - baseAn.overdueCount,
+    baselineCompliancePct: baseAn.slaCompliancePct,
+    targetCompliancePct: targAn.slaCompliancePct,
+    deltaCompliancePct: Math.round((targAn.slaCompliancePct - baseAn.slaCompliancePct) * 10) / 10,
+    hasNotificationIds: hasNotif,
+    addedNotifications: added,
+    removedNotifications: removed,
+    newlyClosedCount: newlyClosed,
+    newlyOverdueCount: newlyOverdue,
+    unchangedCount: unchanged,
+    workCenterDiffs,
+  });
+});
+
+app.get('/api/batches', (req, res) => {
+  const includeId = Number(req.query.include_id || 0);
+  const d = getDb();
+  const records = includeId
+    ? d.prepare('SELECT id, file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, is_confirmed FROM report_batches WHERE is_confirmed = 1 OR id = ? ORDER BY id DESC').all(includeId)
+    : d.prepare('SELECT id, file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, is_confirmed FROM report_batches WHERE is_confirmed = 1 ORDER BY id DESC').all();
+  res.json(records.map((r) => ({
+    id: r.id,
+    fileName: r.file_name,
+    sheetName: r.sheet_name,
+    uploadedAt: r.uploaded_at,
+    rowCount: r.row_count,
+    columnCount: r.column_count,
+    isConfirmed: Boolean(r.is_confirmed),
+    columns: JSON.parse(r.columns_json),
+  })));
+});
+
+app.post('/api/batches/:id/confirm', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const d = getDb();
+  const rec = d.prepare('SELECT file_name, sheet_name, row_count FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  d.prepare('UPDATE report_batches SET is_confirmed = 1 WHERE id = ?').run(id);
+  res.json({ id, isConfirmed: true });
+});
+
+app.delete('/api/batches/:id', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  getDb().prepare('DELETE FROM report_batches WHERE id = ?').run(id);
+  res.json({ deleted: id });
+});
+
+app.get('/api/batches/:id/rows', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const allRows = deserializeRows(rec);
+  const columns = JSON.parse(rec.columns_json);
+  const category = String(req.query.category || 'all').trim().toLowerCase();
+  const page = Math.max(1, Number(req.query.page || 1));
+  const pageSize = Math.min(2000, Math.max(50, Number(req.query.page_size || 500)));
+  const [filtered, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
+  const start = (page - 1) * pageSize;
+  const visibleCols = category === 'all' ? columns : columns.filter((c) => c.category === category);
+  res.json({
+    batchId: id,
+    totalRows: allRows.length,
+    filteredRows: filtered.length,
+    filterSummary,
+    filterOptions: { areas: [], workCenters: [], priorities: [], slaStatuses: [], statuses: [], createdByList: [] },
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+    columns: visibleCols,
+    allColumns: columns,
+    rows: filtered.slice(start, start + pageSize),
+  });
+});
+
+app.get('/api/batches/:id/category-values', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const columns = JSON.parse(rec.columns_json);
+  const key = String(req.query.key || '').trim();
+  const col = columns.find((c) => c.key === key);
+  if (!col) return res.status(400).json({ error: 'Unknown column' });
+  const rows = deserializeRows(rec);
+  const counts = new Map();
+  for (const r of rows) {
+    const t = cellText(r.cells[key]) || BLANK_TOKEN;
+    counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const ordered = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 300);
+  res.json({
+    key,
+    label: col.label,
+    totalRowsInScope: rows.length,
+    distinct: counts.size,
+    truncated: counts.size > 300,
+    values: ordered.map(([v, c]) => ({ value: v, label: v === BLANK_TOKEN ? '(Blanks)' : v, count: c })),
+  });
+});
+
+app.get('/api/batches/:id/analytics', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const columns = JSON.parse(rec.columns_json);
+  const allRows = deserializeRows(rec);
+  const [filtered] = applyFiltersAndSort(columns, allRows, req.query);
+  res.json(computeAnalytics(columns, filtered, String(req.query.year || 'ALL'), allRows.length));
+});
+
+app.get('/api/batches/:id/custom-pivot', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const columns = JSON.parse(rec.columns_json);
+  const rows = deserializeRows(rec);
+  const keys = resolveKeys(columns);
+  const rowKey = String(req.query.rowKey || columns[0]?.key || '');
+  const colKey = String(req.query.colKey || columns[1]?.key || '');
+  const labels = Object.fromEntries(columns.map((c) => [c.key, c.label]));
+  res.json(buildPivot(rows, rowKey, colKey, keys, labels[rowKey] || rowKey, labels[colKey] || colKey, String(req.query.metric || 'count')));
+});
+
+app.get('/api/batches/:id/export/excel', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const columns = JSON.parse(rec.columns_json);
+  const [rows, filterSummary] = applyFiltersAndSort(columns, deserializeRows(rec), req.query);
+  const wb = XLSX.utils.book_new();
+  const dataRows = [columns.map((c) => c.label), ...rows.map((r) => columns.map((c) => r.cells[c.key] ?? ''))];
+  const ws = XLSX.utils.aoa_to_sheet(dataRows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Raw Data');
+  const out = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
+  const suffix = filterSummary ? 'Filtered_Report' : 'Report';
+  res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.xlsx"`);
+  res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(out);
+});
+
+// ---- Pure-Node Complete Landscape A4 PDF 1.4 Builder (All Pivots, All Columns, All Rows) ----
+function pdfSafeText(val) {
+  return String(val ?? '')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .trim();
+}
+
+function pdfEsc(s) {
+  return pdfSafeText(s).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function wrapCellLines(val, maxChars) {
+  const clean = pdfSafeText(val);
+  if (!clean) return ['-'];
+  const cap = Math.max(4, maxChars);
+  const out = [];
+  let remaining = clean;
+  while (remaining.length > cap) {
+    let splitAt = remaining.lastIndexOf(' ', cap);
+    if (splitAt < Math.floor(cap * 0.45)) splitAt = cap;
+    out.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+  if (remaining) out.push(remaining);
+  return out.length ? out : ['-'];
+}
+
+function createLandscapePdfDoc() {
+  const pageW = 841.89;
+  const pageH = 595.28;
+  const margin = 24;
+  const bottomLimit = 28;
+  const pages = [];
+  let ops = [];
+  let y = pageH - margin;
+
+  function ensurePage() {
+    if (!pages.length) {
+      ops = [];
+      pages.push(ops);
+      y = pageH - margin;
+    }
+  }
+
+  function newPage() {
+    ops = [];
+    pages.push(ops);
+    y = pageH - margin;
+  }
+
+  function drawText(text, x, ty, font = 'F1', size = 8, rgb = [0.09, 0.09, 0.11]) {
+    ops.push(`BT /${font} ${size} Tf ${rgb[0]} ${rgb[1]} ${rgb[2]} rg 1 0 0 1 ${x.toFixed(2)} ${ty.toFixed(2)} Tm (${pdfEsc(text)}) Tj ET`);
+  }
+
+  function fillRect(x, ry, w, h, rgb) {
+    ops.push(`q ${rgb[0]} ${rgb[1]} ${rgb[2]} rg ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f Q`);
+  }
+
+  function strokeRect(x, ry, w, h, rgb = [0.84, 0.84, 0.87], lw = 0.4) {
+    ops.push(`q ${lw} w ${rgb[0]} ${rgb[1]} ${rgb[2]} RG ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S Q`);
+  }
+
+  function addHeading(text, size = 12, bold = true) {
+    ensurePage();
+    if (y - (size + 8) < bottomLimit) newPage();
+    drawText(text, margin, y - size, bold ? 'F2' : 'F1', size, [0.04, 0.04, 0.05]);
+    y -= size + 6;
+  }
+
+  function addSpacer(px = 8) {
+    ensurePage();
+    y -= px;
+  }
+
+  function addTable({ headers, rows, colWidths, fontSize = 6.8, lineHeight = 8.4 }) {
+    ensurePage();
+    const totalW = colWidths.reduce((a, b) => a + b, 0);
+    const maxCharsArr = colWidths.map((w) => Math.max(4, Math.floor((w - 6) / (fontSize * 0.54))));
+    const headerWrapped = headers.map((h, i) => wrapCellLines(h, maxCharsArr[i]));
+    const headerH = Math.max(1, ...headerWrapped.map((lines) => lines.length)) * lineHeight + 7;
+
+    function drawTableHeader() {
+      if (y - headerH < bottomLimit) newPage();
+      const topY = y;
+      const boxY = topY - headerH;
+      fillRect(margin, boxY, totalW, headerH, [0.07, 0.07, 0.09]);
+      let cx = margin;
+      for (let i = 0; i < headers.length; i++) {
+        strokeRect(cx, boxY, colWidths[i], headerH, [0.22, 0.22, 0.26], 0.35);
+        headerWrapped[i].forEach((ln, li) => {
+          drawText(ln, cx + 3, topY - 4 - (li + 0.82) * lineHeight, 'F2', fontSize, [1, 1, 1]);
+        });
+        cx += colWidths[i];
+      }
+      y = boxY;
+    }
+
+    drawTableHeader();
+    rows.forEach((row, rIdx) => {
+      const wrappedCols = colWidths.map((_, i) => wrapCellLines(row[i] ?? '-', maxCharsArr[i]));
+      const rowH = Math.max(1, ...wrappedCols.map((lines) => lines.length)) * lineHeight + 5;
+      if (y - rowH < bottomLimit) {
+        newPage();
+        drawTableHeader();
+      }
+      const topY = y;
+      const boxY = topY - rowH;
+      if (rIdx % 2 === 1) {
+        fillRect(margin, boxY, totalW, rowH, [0.97, 0.97, 0.98]);
+      }
+      let cx = margin;
+      for (let i = 0; i < colWidths.length; i++) {
+        strokeRect(cx, boxY, colWidths[i], rowH, [0.85, 0.85, 0.88], 0.35);
+        wrappedCols[i].forEach((ln, li) => {
+          drawText(ln, cx + 3, topY - 3 - (li + 0.82) * lineHeight, 'F1', fontSize, [0.09, 0.09, 0.11]);
+        });
+        cx += colWidths[i];
+      }
+      y = boxY;
+    });
+  }
+
+  function toBuffer() {
+    ensurePage();
+    const totalPages = pages.length;
+    const objects = [];
+    // 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold
+    objects.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+    const pageObjNums = [];
+    for (let p = 0; p < totalPages; p++) {
+      pageObjNums.push(5 + p * 2);
+    }
+    objects.push(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${totalPages} >>\nendobj\n`);
+    objects.push('3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
+    objects.push('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n');
+
+    const chunks = [Buffer.from('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n', 'latin1')];
+    const offsets = [0];
+    let bytePos = chunks[0].length;
+
+    function pushObjBuffer(buf) {
+      offsets.push(bytePos);
+      chunks.push(buf);
+      bytePos += buf.length;
+    }
+
+    for (const objStr of objects) {
+      pushObjBuffer(Buffer.from(objStr, 'latin1'));
+    }
+
+    for (let p = 0; p < totalPages; p++) {
+      const pageNum = 5 + p * 2;
+      const contentNum = pageNum + 1;
+      const pageOps = [...pages[p]];
+      pageOps.push(
+        `BT /F1 7 Tf 0.45 0.45 0.50 rg 1 0 0 1 ${(pageW - 95).toFixed(2)} 12.00 Tm (Page ${p + 1} of ${totalPages}) Tj ET`
+      );
+      const compressed = zlib.deflateSync(Buffer.from(pageOps.join('\n'), 'latin1'));
+      const pageObj = `${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentNum} 0 R >>\nendobj\n`;
+      pushObjBuffer(Buffer.from(pageObj, 'latin1'));
+      const streamHead = Buffer.from(`${contentNum} 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`, 'latin1');
+      const streamFoot = Buffer.from('\nendstream\nendobj\n', 'latin1');
+      pushObjBuffer(Buffer.concat([streamHead, compressed, streamFoot]));
+    }
+
+    const xrefStart = bytePos;
+    const xrefLines = [`xref\n0 ${offsets.length}\n0000000000 65535 f \n`];
+    for (let i = 1; i < offsets.length; i++) {
+      xrefLines.push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+    }
+    xrefLines.push(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
+    chunks.push(Buffer.from(xrefLines.join(''), 'latin1'));
+    return Buffer.concat(chunks);
+  }
+
+  return { addHeading, addSpacer, addTable, newPage, toBuffer, contentWidth: pageW - margin * 2 };
+}
+
+app.get('/api/batches/:id/export/pdf', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+
+  const columns = JSON.parse(rec.columns_json);
+  const allRows = deserializeRows(rec);
+  const [rows, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
+  const analytics = computeAnalytics(columns, rows, 'ALL');
+
+  const pdf = createLandscapePdfDoc();
+  const cw = pdf.contentWidth;
+  pdf.addHeading(`LedgerGrid Operations Report - ${rec.file_name}`, 14, true);
+  pdf.addHeading(
+    `Sheet: ${rec.sheet_name} | ${filterSummary ? `Scope: ${filterSummary}` : `Total Items: ${rec.row_count}`} | Exported Rows: ${rows.length} | Columns: ${columns.length} | Generated: ${new Date().toISOString()}`,
+    8.5,
+    false
+  );
+  pdf.addSpacer(6);
+
+  pdf.addTable({
+    headers: ['Exported Rows', 'Closed', 'Open Backlog', 'On Time SLA', 'Overdue SLA', 'SLA Compliance', 'Avg Elapsed'],
+    rows: [[
+      String(rows.length),
+      String(analytics.closedCount),
+      String(analytics.openCount),
+      String(analytics.onTimeCount),
+      String(analytics.overdueCount),
+      `${analytics.slaCompliancePct}%`,
+      `${analytics.avgElapsedDays} d`,
+    ]],
+    colWidths: Array(7).fill(cw / 7),
+    fontSize: 8,
+    lineHeight: 10,
+  });
+  pdf.addSpacer(10);
+
+  const pivots = [
+    ['Pivot Summary - Main WorkCtr x SLA Status', analytics.workCenterPivot],
+    ['Pivot Summary - Priority x SLA Status', analytics.prioritySlaPivot],
+    ['Pivot Summary - Priority x Ageing', analytics.priorityAgeingPivot],
+    ['Pivot Summary - Planner Group x Coding', analytics.plannerCodingPivot],
+  ];
+  for (const [title, pv] of pivots) {
+    if (!pv || !pv.rows || !pv.rows.length) continue;
+    pdf.addHeading(title, 10, true);
+    const hdrs = [pv.rowLabel, ...pv.colValues, 'Row Total', '% of Total', 'Overdue %'];
+    const colW = [140, ...pv.colValues.map(() => (cw - 310) / Math.max(1, pv.colValues.length)), 58, 56, 56];
+    const pRows = pv.rows.map((pr) => [
+      pr.rowValue,
+      ...pv.colValues.map((cv) => String(pr.cells[cv] || 0)),
+      String(pr.total),
+      `${pr.sharePct}%`,
+      `${pr.overdueRate}%`,
+    ]);
+    pRows.push(['Grand Total', ...pv.colValues.map((cv) => String(pv.colTotals[cv] || 0)), String(pv.grandTotal), '100.0%', '-']);
+    pdf.addTable({ headers: hdrs, rows: pRows, colWidths: colW, fontSize: 7.2, lineHeight: 9 });
+    pdf.addSpacer(8);
+  }
+
+  if (analytics.monthlySeries && analytics.monthlySeries.length) {
+    pdf.addHeading('Monthly Intake, Closure & SLA Trend', 10, true);
+    pdf.addTable({
+      headers: ['Month', 'Total Intake', 'Closed', 'On Time SLA', 'Overdue SLA', 'SLA Compliance %'],
+      rows: analytics.monthlySeries.map((m) => [
+        m.label || m.key,
+        String(m.total || 0),
+        String(m.closed || 0),
+        String(m.onTime || 0),
+        String(m.overdue || 0),
+        `${m.slaCompliancePct || 0}%`,
+      ]),
+      colWidths: Array(6).fill(cw / 6),
+      fontSize: 7.2,
+      lineHeight: 9,
+    });
+  }
+
+  // Export 100% of columns (in 8-column bands) and 100% of rows with zero truncation
+  const bandSize = 8;
+  for (let bandIdx = 0; bandIdx < Math.max(1, columns.length); bandIdx += bandSize) {
+    const bandCols = columns.slice(bandIdx, bandIdx + bandSize);
+    pdf.newPage();
+    pdf.addHeading(
+      `Complete Records - Columns ${bandIdx + 1}-${Math.min(columns.length, bandIdx + bandCols.length)} of ${columns.length} (${rows.length} Rows)`,
+      10,
+      true
+    );
+    if (!rows.length) {
+      pdf.addHeading('No records match the current filter criteria.', 8.5, false);
+      continue;
+    }
+    const rowNumW = 36;
+    const dataColW = (cw - rowNumW) / Math.max(1, bandCols.length);
+    const colWidths = [rowNumW, ...bandCols.map(() => dataColW)];
+    const headers = ['#', ...bandCols.map((c) => c.label)];
+    const tableRows = rows.map((r, idx) => [
+      String(r.rowIndex ?? r.rowNumber ?? idx + 1),
+      ...bandCols.map((c) => {
+        const v = r.cells?.[c.key];
+        return v === undefined || v === null || String(v).trim() === '' ? '-' : String(v);
+      }),
+    ]);
+    pdf.addTable({ headers, rows: tableRows, colWidths, fontSize: 6.4, lineHeight: 7.8 });
+  }
+
+  const outBuf = pdf.toBuffer();
+  const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
+  const suffix = filterSummary ? 'Filtered_Report' : 'Monthly_Report';
+  res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.pdf"`);
+  res.type('application/pdf').send(outBuf);
+});
+
+app.post('/api/upload', async (req, res) => {
+  try {
+    const files = await parseMultipart(req);
+    const f = files[0];
+    if (!f || !f.filename) return res.status(400).json({ error: 'No file part provided' });
+    const parsed = parseWorkbookBuffer(f.buffer, f.filename);
+    const uploadedAt = new Date().toISOString();
+    const blob = serializeRows(parsed.rows);
+    const d = getDb();
+    d.prepare('DELETE FROM report_batches WHERE is_confirmed = 0').run();
+    const info = d
+      .prepare('INSERT INTO report_batches (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)')
+      .run(parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob);
+    res.status(201).json({
+      id: Number(info.lastInsertRowid),
+      uploadedAt,
+      fileName: parsed.fileName,
+      sheetName: parsed.sheetName,
+      rowCount: parsed.rowCount,
+      columnCount: parsed.columnCount,
+      isConfirmed: false,
+      columns: parsed.columns,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+const AI_NAMED_COLORS = {
+  red: '#dc2626', crimson: '#e11d48', blue: '#2563eb', sky: '#0284c7',
+  green: '#16a34a', emerald: '#059669', amber: '#d97706', orange: '#ea580c',
+  yellow: '#ca8a04', purple: '#9333ea', violet: '#7c3aed', indigo: '#4f46e5',
+  pink: '#db2777', rose: '#e11d48', teal: '#0d9488', black: '#09090b', slate: '#334155',
+};
+
+function dispatchAiReadyEvent(promptId, currentCfg) {
+  const d = getDb();
+  const batches = d
+    .prepare('SELECT id, file_name, sheet_name, row_count, column_count, uploaded_at, columns_json, rows_json, rows_blob FROM report_batches WHERE is_confirmed = 1 ORDER BY id DESC')
+    .all();
+  const customCnt = d.prepare('SELECT COUNT(*) AS cnt FROM custom_charts').get().cnt;
+  const grCnt = d.prepare('SELECT COUNT(*) AS cnt FROM saved_graph_reports').get().cnt;
+  const pid = String(promptId || '').trim().toLowerCase();
+
+  if (pid === 'live_summary') {
+    if (!batches.length) {
+      return {
+        reply: `No confirmed workbooks saved yet (${customCnt} custom chart(s), ${grCnt} saved graph report(s)). Upload a CSV or Excel workbook in Workspace & Pivots to compute live SLA metrics and pivots.`,
+        actionsExecuted: ['Inspected live database'],
+        graphConfig: currentCfg,
+        suggestedActions: [
+          { label: 'Open Workspace', type: 'navigate', href: '/reports' },
+          { label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' },
+        ],
+        source: 'event_handler',
+      };
+    }
+    const latest = batches[0];
+    const cols = JSON.parse(latest.columns_json);
+    const rows = deserializeRows(latest);
+    const an = computeAnalytics(cols, rows, 'ALL');
+    const totalAllRows = batches.reduce((acc, b) => acc + Number(b.row_count || 0), 0);
+    return {
+      reply:
+        `Workspace Summary (${batches.length} confirmed batch(es), ${totalAllRows.toLocaleString()} combined rows):\n` +
+        `• Latest: ${latest.file_name} (${latest.sheet_name}) — ${an.totalRows.toLocaleString()} rows × ${cols.length} columns\n` +
+        `• Closed: ${an.closedCount.toLocaleString()} · Open Backlog: ${an.openCount.toLocaleString()}\n` +
+        `• SLA Compliance: ${an.slaCompliancePct}% (On Time: ${an.onTimeCount.toLocaleString()} · Overdue: ${an.overdueCount.toLocaleString()})\n` +
+        `• Saved Studio Assets: ${customCnt} Custom Chart(s), ${grCnt} Graph Report(s)`,
+      actionsExecuted: ['Computed live SLA summary from database'],
+      graphConfig: currentCfg,
+      suggestedActions: [
+        { label: 'Print History PDF', type: 'print_history_pdf' },
+        { label: 'Open Workspace', type: 'navigate', href: '/reports' },
+      ],
+      source: 'event_handler',
+    };
+  }
+
+  if (pid === 'brand_rules_list') {
+    const rules = currentCfg.companyColors || [];
+    if (!rules.length) {
+      return {
+        reply: 'No company brand rules are saved yet. Save one in Custom Charts (or run the Company ABC prompt) and it will apply automatically whenever that company is used.',
+        actionsExecuted: ['Checked Saved Brand Rules (0 found)'],
+        graphConfig: currentCfg,
+        suggestedActions: [
+          { label: 'Save Company ABC (red + gear)', type: 'run_prompt', promptId: 'auto_brand_abc' },
+          { label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' },
+        ],
+        source: 'event_handler',
+      };
+    }
+    const lines = rules.map((r) => `• ${r.company}: ${r.color} · icon '${r.icon || 'building'}'${r.iconDataUrl ? ' · PNG logo' : ''}`);
+    return {
+      reply: `Saved Company Brand Rules (${rules.length}):\n${lines.join('\n')}`,
+      actionsExecuted: [`Loaded ${rules.length} saved company rule(s)`],
+      graphConfig: currentCfg,
+      suggestedActions: [{ label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' }],
+      source: 'event_handler',
+    };
+  }
+
+  if (pid === 'auto_brand_abc') {
+    const updatedCfg = upsertCompanyColorRules([
+      { company: 'Company ABC', color: '#dc2626', icon: 'settings', note: 'Saved via AI Ready Prompt' },
+    ]);
+    return {
+      reply:
+        "Saved brand rule: Company ABC → Red (#dc2626) + Settings Gear icon.\n" +
+        "Any chart using 'Company ABC' in Custom Charts or Workspace will now apply this color and icon automatically.",
+      actionsExecuted: ['Saved Company ABC (#dc2626, settings icon)'],
+      graphConfig: updatedCfg,
+      suggestedActions: [
+        { label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' },
+        { label: 'Show Saved Rules', type: 'run_prompt', promptId: 'brand_rules_list' },
+      ],
+      source: 'event_handler',
+    };
+  }
+
+  const guides = {
+    custom_charts_guide: {
+      reply:
+        'Saved Company Icons & Colors:\n' +
+        '1. Open Custom Charts and save a rule under Saved Company Brand Rules (pick color, icon like Settings Gear, or upload a PNG logo).\n' +
+        '2. Typing a matching company name in Step 3 auto-fills its color and icon, and keeping Auto-Save checked remembers new ones.\n' +
+        "3. Click '+ Use' on any saved company rule to insert it into your active chart immediately.",
+      suggestedActions: [{ label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' }],
+    },
+    pdf_export_guide: {
+      reply:
+        'Complete Zero-Truncation PDF Printing:\n' +
+        "• History & Exports -> 'Print Report to PDF' exports summary KPIs, all confirmed batches, Batch Diff, charts, all 4 operational pivots, and every row across every column.\n" +
+        "• Each batch row's 'Print PDF' button and Workspace 'Export PDF' export all columns (in 8-column bands) and all rows with repeating headers.",
+      suggestedActions: [
+        { label: 'Print History PDF', type: 'print_history_pdf' },
+        { label: 'Open History & Exports', type: 'navigate', href: '/' },
+      ],
+    },
+    batch_diff_guide: {
+      reply:
+        'Batch-to-Batch Diff Comparison:\n' +
+        '1. Open History & Exports and select Baseline vs Target batches under Batch-to-Batch Diff.\n' +
+        '2. Inspect added, removed, newly closed, and newly overdue notification counts plus Work Center deltas.\n' +
+        "3. Click 'Print Diff PDF' to download the comparison report.",
+      suggestedActions: [{ label: 'Open History & Diff', type: 'navigate', href: '/' }],
+    },
+    upload_guide: {
+      reply:
+        'Upload & Confirmation Workflow:\n' +
+        '1. Go to Workspace & Pivots and upload an .xlsx or .csv workbook (handles 13k–126k+ rows).\n' +
+        '2. Review the grid, filters, and pivots while the Conversion Review Lock protects History.\n' +
+        "3. Click 'Confirm & Save to History' to commit the batch permanently.",
+      suggestedActions: [{ label: 'Open Workspace', type: 'navigate', href: '/reports' }],
+    },
+    pivots_guide: {
+      reply:
+        '5 Reconciled Operational Pivot Tables:\n' +
+        '• Main WorkCtr × SLA Status\n• Priority × SLA Status\n• Priority × Ageing\n• Planner Group × Coding\n• Custom Pivot (any row/col/metric)\n' +
+        'Every Row Total, Column Total, and Grand Total reconciles 100% with the active filter scope.',
+      suggestedActions: [{ label: 'Open Workspace', type: 'navigate', href: '/reports' }],
+    },
+  };
+  if (guides[pid]) {
+    return {
+      reply: guides[pid].reply,
+      actionsExecuted: [`Executed prompt handler: ${pid}`],
+      graphConfig: currentCfg,
+      suggestedActions: guides[pid].suggestedActions,
+      source: 'event_handler',
+    };
+  }
+  return null;
+}
+
+app.post('/api/ai-helper', async (req, res) => {
+  const message = String(req.body?.message || '').trim();
+  const promptId = String(req.body?.promptId || '').trim();
+  if (!message) return res.status(400).json({ error: 'Please type a message or click a ready prompt.' });
+
+  let cfg = loadGraphConfig();
+  if (promptId) {
+    const evRes = dispatchAiReadyEvent(promptId, cfg);
+    if (evRes) return res.json(evRes);
+  }
+
+  const low = message.toLowerCase();
+  const colorMatches = [...message.matchAll(/([A-Za-z0-9 &_-]{2,30})\s+(?:is|=|:)\s+(#[0-9a-fA-F]{6}|red|crimson|blue|sky|green|emerald|amber|orange|yellow|purple|violet|indigo|pink|rose|teal|black|slate)/gi)];
+  if (colorMatches.length) {
+    const iconMatch = low.match(/\b(settings|gear|building|factory|wrench|shield|star|zap|truck|layers)\b/);
+    const chosenIcon = iconMatch ? (iconMatch[1] === 'gear' ? 'settings' : iconMatch[1]) : 'building';
+    const rules = colorMatches.map((m) => ({
+      company: m[1].trim(),
+      color: m[2].startsWith('#') ? m[2] : (AI_NAMED_COLORS[m[2].toLowerCase()] || '#0284c7'),
+      icon: chosenIcon,
+      note: 'Saved via AI Helper',
+    }));
+    cfg = upsertCompanyColorRules(rules);
+    return res.json({
+      reply: `Saved company brand rule(s): ${rules.map((r) => `${r.company} (${r.color}, ${r.icon})`).join(', ')}. Workspace and Custom Charts will apply them automatically.`,
+      actionsExecuted: [`Saved ${rules.length} company brand rule(s).`],
+      graphConfig: cfg,
+      suggestedActions: [{ label: 'Open Custom Charts', type: 'navigate', href: '/custom-charts' }],
+      source: 'system_guide',
+    });
+  }
+
+  if (low.includes('summary') || low.includes('sla') || low.includes('status')) {
+    return res.json(dispatchAiReadyEvent('live_summary', cfg));
+  }
+  if (low.includes('brand') || low.includes('color') || low.includes('icon')) {
+    return res.json(dispatchAiReadyEvent('brand_rules_list', cfg));
+  }
+  if (low.includes('pdf') || low.includes('print') || low.includes('export')) {
+    return res.json(dispatchAiReadyEvent('pdf_export_guide', cfg));
+  }
+  if (low.includes('diff') || low.includes('compare')) {
+    return res.json(dispatchAiReadyEvent('batch_diff_guide', cfg));
+  }
+  if (low.includes('pivot')) {
+    return res.json(dispatchAiReadyEvent('pivots_guide', cfg));
+  }
+  if (low.includes('upload') || low.includes('excel') || low.includes('csv')) {
+    return res.json(dispatchAiReadyEvent('upload_guide', cfg));
+  }
+
+  return res.json(dispatchAiReadyEvent('live_summary', cfg));
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  getDb();
+  console.log(`LedgerGrid Ops listening on http://0.0.0.0:${PORT}`);
+});

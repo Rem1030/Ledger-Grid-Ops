@@ -1,0 +1,6 @@
+{
+  "name": "LedgerGrid Ops",
+  "description": "Work Order & SLA Analytics workspace for multi-column Excel reports, pivot reconciliation, and spacious Roboto charts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

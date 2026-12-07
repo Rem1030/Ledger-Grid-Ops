@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <title>Sign in — LedgerGrid Ops</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+</head>
+<body>
+  <main class="login-wrap">
+    <div class="login-stack">
+      <section class="card login-card">
+        <div class="login-brand-header">
+          <div>
+            <div class="brand">LedgerGrid Ops</div>
+            <span class="brand-sub">Work Order &amp; SLA Analytics · Protected Access</span>
+          </div>
+          <div class="login-mono-emblem" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+              <rect x="3" y="11" width="18" height="11" rx="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="auth-mode-tabs" role="tablist" aria-label="Authentication mode">
+          <button type="button" id="tab-login" class="auth-mode-tab active" role="tab" aria-selected="true">Sign in</button>
+          <button type="button" id="tab-register" class="auth-mode-tab" role="tab" aria-selected="false">Create Account</button>
+          <button type="button" id="tab-forgot" class="auth-mode-tab" role="tab" aria-selected="false">Forgot Password</button>
+        </div>
+
+        <!-- Global Gmail Security Alert Banner (triggered after 3 failed login attempts) -->
+        <div id="security-alert-banner" class="login-alert-banner" role="alert" hidden></div>
+
+        <!-- Panel 1: 3-Input Sign In -->
+        <form id="login-form" style="display:flex; flex-direction:column; gap:12px;" autocomplete="off" novalidate>
+          <h1>Sign in</h1>
+          <div id="login-success" class="login-success" role="status" hidden></div>
+          <div id="login-error" class="login-error" role="alert" hidden></div>
+
+          <div class="form-field" id="field-login-username">
+            <label for="login-username">Username <span class="muted-meta">(Letters only, max 50)</span></label>
+            <input id="login-username" name="username" type="text" class="form-input"
+                   placeholder="e.g. Juan Dela Cruz"
+                   autocomplete="off" autocapitalize="words" spellcheck="false"
+                   minlength="3" maxlength="50" required autofocus />
+            <div id="err-login-username" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-login-email">
+            <label for="login-email">Recovery Gmail <span class="muted-meta">(@gmail.com only)</span></label>
+            <input id="login-email" name="email" type="email" class="form-input"
+                   placeholder="yourname@gmail.com"
+                   autocomplete="email" autocapitalize="none" spellcheck="false"
+                   maxlength="100" required />
+            <div id="err-login-email" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-login-password">
+            <label for="login-password">Password</label>
+            <div class="pw-row">
+              <input id="login-password" name="password" type="password" class="form-input"
+                     placeholder="Enter your password"
+                     autocomplete="current-password" maxlength="128" required />
+              <button type="button" id="pw-toggle" class="pw-toggle" aria-label="Show password">Show</button>
+            </div>
+            <div id="err-login-password" class="field-error-bar" hidden></div>
+          </div>
+
+          <button type="submit" id="login-submit" class="btn-primary">Sign in</button>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="goto-register-btn" class="btn-link-subtle">New user? Create account</button>
+            <button type="button" id="goto-forgot-btn" class="btn-link-subtle">Forgot password?</button>
+          </div>
+          <p class="muted-meta" style="text-align:center;">
+            3 consecutive wrong attempts automatically send a Gmail security alert.
+          </p>
+        </form>
+
+        <!-- Panel 2: Create New Account with Live Requirement Checklist -->
+        <form id="register-form" style="display:flex; flex-direction:column; gap:12px;" hidden novalidate>
+          <h1>Create New Account</h1>
+          <div id="register-error" class="login-error" role="alert" hidden></div>
+
+          <div class="form-field" id="field-reg-username">
+            <label for="reg-username">Full Name / Username <span class="muted-meta">(No numbers, 3–50 chars)</span></label>
+            <input id="reg-username" type="text" class="form-input"
+                   placeholder="e.g. Juan Dela Cruz"
+                   autocapitalize="words" spellcheck="false"
+                   minlength="3" maxlength="50" required />
+            <div id="err-reg-username" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-reg-email">
+            <label for="reg-email">Gmail Address <span class="muted-meta">(@gmail.com required)</span></label>
+            <input id="reg-email" type="email" class="form-input"
+                   placeholder="yourname@gmail.com"
+                   autocapitalize="none" spellcheck="false"
+                   maxlength="100" required />
+            <div id="err-reg-email" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-reg-password">
+            <label for="reg-password">Strong Password</label>
+            <div class="pw-row">
+              <input id="reg-password" type="password" class="form-input"
+                     placeholder="8+ chars, Upper, Lower & Special"
+                     minlength="8" maxlength="128" required />
+              <button type="button" id="reg-pw-toggle" class="pw-toggle" aria-label="Show password">Show</button>
+            </div>
+            <div id="err-reg-password" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-reg-password2">
+            <label for="reg-password-confirm">Confirm Password</label>
+            <input id="reg-password-confirm" type="password" class="form-input"
+                   placeholder="Re-enter your password"
+                   minlength="8" maxlength="128" required />
+            <div id="err-reg-password2" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="auth-checklist" aria-live="polite">
+            <div class="auth-checklist-title">Account Creation Requirements</div>
+            <div class="auth-check-item" id="chk-user-nodigit">○ Username: NO numbers (0–9) allowed</div>
+            <div class="auth-check-item" id="chk-user-len">○ Username: 3 to 50 characters only</div>
+            <div class="auth-check-item" id="chk-email-gmail">○ Email: Must be a valid @gmail.com account</div>
+            <div class="auth-check-item" id="chk-pw-len">○ Password: At least 8 characters long</div>
+            <div class="auth-check-item" id="chk-pw-upper">○ Password: At least 1 uppercase letter (A–Z)</div>
+            <div class="auth-check-item" id="chk-pw-lower">○ Password: At least 1 lowercase letter (a–z)</div>
+            <div class="auth-check-item" id="chk-pw-special">○ Password: At least 1 special character (!@#$...)</div>
+            <div class="auth-check-item" id="chk-pw-match">○ Passwords match</div>
+          </div>
+
+          <div style="display:flex; gap:8px;">
+            <button type="button" id="cancel-register-btn" class="btn-secondary" style="flex:1;">Back</button>
+            <button type="submit" id="register-submit" class="btn-primary" style="flex:2;">Create Account &amp; Sign in</button>
+          </div>
+        </form>
+
+        <!-- Panel 3: Working Forgot Password (2-Step Gmail Verification) -->
+        <form id="forgot-form" style="display:flex; flex-direction:column; gap:12px;" hidden novalidate>
+          <h1>Recover Password</h1>
+          <div id="forgot-success" class="login-success" role="status" hidden></div>
+          <div id="forgot-inbox-notice" class="login-success" role="status" hidden style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:0.78rem;"></div>
+          <div id="forgot-error" class="login-error" role="alert" hidden></div>
+
+          <div class="form-field" id="field-forgot-username">
+            <label for="forgot-username">Account Username</label>
+            <input id="forgot-username" type="text" class="form-input"
+                   placeholder="Your account username (no numbers)"
+                   maxlength="50" required />
+            <div id="err-forgot-username" class="field-error-bar" hidden></div>
+          </div>
+
+          <div class="form-field" id="field-forgot-email">
+            <label for="forgot-email">Registered Gmail (@gmail.com)</label>
+            <input id="forgot-email" type="email" class="form-input"
+                   placeholder="yourname@gmail.com"
+                   maxlength="100" required />
+            <div id="err-forgot-email" class="field-error-bar" hidden></div>
+          </div>
+
+          <div id="forgot-step2-wrap" style="display:flex; flex-direction:column; gap:12px;" hidden>
+            <div class="form-field" id="field-forgot-code">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <label for="forgot-code">6-Digit Gmail Verification Code</label>
+                <button type="button" id="forgot-resend-btn" class="btn-link-subtle" style="font-size:0.75rem;">Resend Code</button>
+              </div>
+              <input id="forgot-code" type="text" inputmode="numeric" class="form-input"
+                     placeholder="Enter 6-digit code" maxlength="6" />
+              <div id="err-forgot-code" class="field-error-bar" hidden></div>
+            </div>
+
+            <div class="form-field" id="field-forgot-newpw">
+              <label for="forgot-newpw">New Strong Password</label>
+              <input id="forgot-newpw" type="password" class="form-input"
+                     placeholder="8+ chars, Upper, Lower & Special" maxlength="128" />
+              <div id="err-forgot-newpw" class="field-error-bar" hidden></div>
+            </div>
+
+            <div class="form-field" id="field-forgot-newpw2">
+              <label for="forgot-newpw2">Confirm New Password</label>
+              <input id="forgot-newpw2" type="password" class="form-input"
+                     placeholder="Confirm new password" maxlength="128" />
+              <div id="err-forgot-newpw2" class="field-error-bar" hidden></div>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:8px;">
+            <button type="button" id="cancel-forgot-btn" class="btn-secondary" style="flex:1;">Back</button>
+            <button type="submit" id="forgot-submit" class="btn-primary" style="flex:2;">Send Recovery Code</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+  <script src="{{ url_for('static', filename='js/login.js') }}"></script>
+</body>
+</html>

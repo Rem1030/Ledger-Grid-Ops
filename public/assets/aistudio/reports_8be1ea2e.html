@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerGrid Ops — Workspace, Filters, Pivots &amp; Graphs</title>
+  <meta name="description" content="Convert 13,000+ Excel rows with strict conversion confirmation, customizable SLA charts, AI company color memory, and Gemini AI reporting assistant." />
+  <meta name="keywords" content="Excel analytics, work order SLA reporting, pivot tables, customizable graphs, company color memory, Gemini AI" />
+  <meta property="og:title" content="LedgerGrid Operations — SLA Analytics &amp; Custom Graphs" />
+  <meta property="og:description" content="Strict Excel conversion review lock, reconciled pivot tables, AI company color memory, and custom graph PDF/Excel exports." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700;800&family=Lora:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&family=Oswald:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+</head>
+<body>
+  <div class="layout" id="app-layout">
+    <aside class="sidebar no-print" id="sidebar">
+      <div class="sidebar-top">
+        <div>
+          <div class="brand">LedgerGrid Ops</div>
+          <span class="brand-sub">Work Order &amp; SLA Analytics</span>
+        </div>
+        <nav class="nav">
+          <a href="/reports" class="nav-link active" data-guard-nav="true">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            <span>Workspace &amp; Pivots</span>
+          </a>
+          <a href="/custom-charts" class="nav-link" data-guard-nav="true">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
+            <span>Custom Charts</span>
+          </a>
+          <a href="/" class="nav-link" data-guard-nav="true">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>History &amp; Exports</span>
+          </a>
+          <a href="/manual" class="nav-link" data-guard-nav="true">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>User Manual</span>
+          </a>
+          <a href="/profile" class="nav-link" data-guard-nav="true">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>Personal Information</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="ai-helper-trigger" class="ai-trigger-btn">
+          <span style="display:inline-flex; align-items:center; gap:7px;">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+            <span>AI System Helper</span>
+          </span>
+          <span class="ai-badge-dot"></span>
+        </button>
+        <a href="/profile" class="user-avatar-card" data-guard-nav="true">
+          <div class="avatar-circle" id="sidebar-avatar-circle">U</div>
+          <div class="user-avatar-meta">
+            <span class="user-avatar-name" id="sidebar-avatar-name">Your Profile</span>
+            <span class="user-avatar-role" id="sidebar-avatar-role">Personal Info &amp; Vault</span>
+          </div>
+        </a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-toggle" class="icon-btn" aria-label="Toggle sidebar">☰</button>
+          <nav class="top-nav">
+            <a href="/reports" class="top-nav-link active" data-guard-nav="true">Workspace</a>
+            <a href="/custom-charts" class="top-nav-link" data-guard-nav="true">Custom Charts</a>
+            <a href="/" class="top-nav-link" data-guard-nav="true">History</a>
+            <a href="/manual" class="top-nav-link" data-guard-nav="true">User Manual</a>
+            <a href="/profile" class="top-nav-link" data-guard-nav="true">Personal Info</a>
+          </nav>
+        </div>
+
+        <input type="search" id="table-search" class="top-search" placeholder="Search every cell in the workbook (e.g. pump 4521)..." autocomplete="off" maxlength="200" />
+
+        <div class="topbar-actions">
+          <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode">☾</button>
+          <button type="button" id="btn-export-pdf" class="btn-secondary">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+            <span>Print PDF</span>
+          </button>
+          <button type="button" id="btn-export-excel" class="btn-secondary">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span>Excel Report</span>
+          </button>
+          <label class="btn-primary">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>Upload Excel</span>
+            <input type="file" id="excel-upload" accept=".xlsx,.xlsm,.csv" hidden />
+          </label>
+        </div>
+      </header>
+
+      <section class="content fade-in">
+        <div id="upload-feedback" class="feedback" hidden></div>
+
+        <!-- Pending Conversion Review Banner (Active while newly uploaded report is not yet confirmed) -->
+        <div id="pending-review-banner" class="pending-review-banner no-print" hidden>
+          <div>
+            <strong style="font-size:0.9rem;">Reviewing Converted Workbook — Not Yet Saved to History</strong>
+            <div class="muted-meta" style="margin-top:2px;">Inspect the 500-row table, pivots, and graphs below. Confirm when satisfied to save to History, or reject to upload a corrected file.</div>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <button type="button" id="btn-reject-reupload" class="btn-reject-reupload">✕ Not Satisfied — Upload New File</button>
+            <button type="button" id="btn-confirm-save" class="btn-confirm-save">✓ Satisfied — Save to History</button>
+          </div>
+        </div>
+
+        <!-- Upload Progress Overlay -->
+        <div id="upload-overlay" class="upload-overlay no-print" hidden>
+          <div class="upload-modal">
+            <div class="upload-spinner"></div>
+            <h3 id="upload-modal-title">Uploading &amp; Processing Excel Workbook</h3>
+            <p id="upload-modal-message" class="muted-meta">Reading worksheet rows...</p>
+            <div class="upload-progress-track">
+              <div id="upload-progress-bar" class="upload-progress-fill" style="width: 12%"></div>
+            </div>
+            <div id="upload-progress-pct" class="tabular" style="font-size: 0.78rem; margin-top: 6px;">12%</div>
+          </div>
+        </div>
+
+        <!-- Clean Empty State (Default on Fresh Open — Zero Instant Data!) -->
+        <div id="workspace-empty" class="card empty-state" hidden>
+          <div class="step-icon-box" style="margin:0 auto 12px; width:48px; height:48px; background:var(--primary); color:var(--primary-fg);">
+            <svg class="btn-svg" style="width:22px; height:22px;" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </div>
+          <h2>Workspace Ready — No Excel Workbook Loaded</h2>
+          <p class="subtitle">Upload your .xlsx or .csv file to choose data views, filter Excel categories, search every cell, reconcile pivot tables, and explore spacious charts strictly for that report.</p>
+          <div style="margin-top:16px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+            <label class="btn-primary">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span>Upload Excel / CSV File</span>
+              <input type="file" id="excel-upload-empty" accept=".xlsx,.xlsm,.csv" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div id="workspace-populated" class="workspace-stack" hidden>
+          <!-- Workbook & Report Search Bar -->
+          <div class="card toolbar no-print batch-toolbar">
+            <div class="batch-toolbar-left">
+              <div class="search-input-wrap">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="search" id="batch-search" class="form-input search-with-icon" placeholder="Search saved reports..." aria-label="Search saved reports" autocomplete="off" />
+              </div>
+              <select id="batch-select" class="toolbar-select" aria-label="Workbook"></select>
+              <select id="year-filter" class="toolbar-select" aria-label="Report year">
+                <option value="ALL">All Report Dates (100%)</option>
+              </select>
+            </div>
+            <div class="batch-toolbar-right">
+              <button type="button" id="btn-filtered-pdf" class="btn-secondary">Filtered PDF</button>
+              <button type="button" id="btn-filtered-excel" class="btn-primary">Export Filtered Excel</button>
+            </div>
+          </div>
+
+          <!-- Summary cards (display only) -->
+          <div class="stat-cards-grid">
+            <div class="card kpi-card kpi-static">
+              <div class="kpi-label"><span>Rows in View</span></div>
+              <div class="kpi-value tabular" id="stat-total-val">0</div>
+              <div class="kpi-meta tabular" id="stat-total-meta">of 0 total rows</div>
+              <div class="stat-bar"><div id="stat-total-bar" class="stat-bar-fill" style="width:100%;"></div></div>
+            </div>
+            <div class="card kpi-card kpi-static">
+              <div class="kpi-label"><span id="stat-closed-pct">Closure Rate (0%)</span></div>
+              <div class="kpi-value tabular" id="stat-closed-val">0</div>
+              <div class="kpi-meta tabular" id="stat-open-meta">0 open</div>
+              <div class="stat-bar"><div id="stat-closed-bar" class="stat-bar-fill" style="width:0%;"></div></div>
+            </div>
+            <div class="card kpi-card kpi-static">
+              <div class="kpi-label"><span id="stat-sla-pct">SLA Compliance (0%)</span></div>
+              <div class="kpi-value tabular status-ontime" id="stat-ontime-val">0</div>
+              <div class="kpi-meta tabular status-overdue" id="stat-overdue-meta">0 overdue</div>
+              <div class="stat-bar" style="background: rgba(225, 29, 72, 0.2);"><div id="stat-sla-bar" class="stat-bar-fill" style="width:0%; background: var(--emerald);"></div></div>
+            </div>
+            <div class="card kpi-card kpi-static">
+              <div class="kpi-label"><span>Avg Elapsed &amp; Request Age</span></div>
+              <div class="kpi-value tabular" id="stat-elapsed-val">0d</div>
+              <div class="kpi-meta tabular" id="stat-age-meta">Avg request age: 0d</div>
+            </div>
+          </div>
+
+          <!-- Clean Dropdown-Based Excel Data Explorer & Filter Bar -->
+          <div class="card cat-panel no-print" id="cat-panel">
+            <div class="card-header" style="margin-bottom:14px;">
+              <div>
+                <h2 style="font-size:1rem;">Excel Data Explorer &amp; Category Filter</h2>
+                <p class="muted-meta">Choose which Excel data section to inspect, filter any category column, or search specific report records.</p>
+              </div>
+              <button type="button" id="btn-clear-all" class="btn-sm">Clear all filters &amp; search</button>
+            </div>
+
+            <div class="explorer-controls-grid">
+              <div class="explorer-field">
+                <label for="column-group-select">Data Type / Columns (Excel)</label>
+                <select id="column-group-select" class="form-input explorer-select"></select>
+              </div>
+
+              <div class="explorer-field">
+                <label for="category-filter-select">Filter by Category Column</label>
+                <div class="explorer-combo">
+                  <select id="category-filter-select" class="form-input explorer-select"></select>
+                  <button type="button" id="btn-open-cat-popover" class="btn-secondary">Filter Values ▾</button>
+                </div>
+              </div>
+
+              <div class="explorer-field explorer-field-search">
+                <label for="panel-table-search">Search Report Records</label>
+                <div class="explorer-combo">
+                  <div class="search-input-wrap" style="flex:1; min-width:160px;">
+                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    <input type="search" id="panel-table-search" class="form-input search-with-icon" placeholder="Search notification, equipment, description..." autocomplete="off" maxlength="200" />
+                  </div>
+                  <select id="find-scope" class="form-input explorer-select" style="max-width:180px;" aria-label="Search scope">
+                    <option value="ALL">All columns</option>
+                  </select>
+                  <label class="find-opt" style="white-space:nowrap;">
+                    <input type="checkbox" id="find-exact" /> Exact match
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div id="active-filters" class="chip-row" aria-live="polite"></div>
+            <div id="find-summary" class="muted-meta" aria-live="polite"></div>
+
+            <div id="cat-popover" class="cat-popover" hidden role="dialog" aria-label="Category values">
+              <div class="cat-pop-head">
+                <strong id="cat-pop-title">Category</strong>
+                <button type="button" id="cat-pop-close" class="btn-sm" aria-label="Close">✕</button>
+              </div>
+              <div class="cat-pop-sort">
+                <button type="button" id="cat-sort-asc" class="btn-sm">Sort A → Z</button>
+                <button type="button" id="cat-sort-desc" class="btn-sm">Sort Z → A</button>
+              </div>
+              <input type="search" id="cat-pop-search" class="form-input" style="width:100%;" placeholder="Search values..." autocomplete="off" />
+              <div class="cat-pop-actions">
+                <button type="button" id="cat-select-all" class="btn-sm">Select all</button>
+                <button type="button" id="cat-select-none" class="btn-sm">Clear</button>
+                <span id="cat-pop-count" class="muted-meta"></span>
+              </div>
+              <div id="cat-pop-list" class="cat-pop-list"></div>
+              <div class="cat-pop-foot">
+                <button type="button" id="cat-pop-reset" class="btn-sm">Reset this category</button>
+                <button type="button" id="cat-pop-apply" class="btn-primary btn-sm-primary">Apply</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Data grid -->
+          <div class="card table-card">
+            <div class="card-header">
+              <div>
+                <h2 id="grid-title">Raw Data Grid</h2>
+                <span id="grid-status" class="muted-meta tabular">Click a column heading to sort (Shift+click adds a second sort). Click any row to inspect every column.</span>
+              </div>
+              <div class="pagination-controls no-print" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <form id="jump-form" class="jump-form" style="display:flex; gap:6px;">
+                  <input type="number" id="jump-row-input" min="1" placeholder="Go to result #" aria-label="Go to result number" />
+                  <button type="submit" class="btn-sm">Go</button>
+                </form>
+                <span id="page-info" class="tabular">Page 1 / 1</span>
+                <button type="button" id="prev-page" class="btn-sm">Prev 500</button>
+                <button type="button" id="next-page" class="btn-primary btn-sm-primary">Next 500</button>
+              </div>
+            </div>
+            <div class="table-scroll grid-scroll">
+              <table id="segregated-table">
+                <thead id="reports-head"></thead>
+                <tbody id="reports-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 5 Converted Pivot Tables -->
+          <div class="card table-card">
+            <div class="card-header">
+              <div>
+                <h2>Converted Pivot Summary Tables</h2>
+                <span id="pivot-meta" class="muted-meta tabular"></span>
+              </div>
+              <div class="pivot-tabs no-print">
+                <button type="button" class="cat-tab active" data-pivot="workcenter">WorkCtr × SLA</button>
+                <button type="button" class="cat-tab" data-pivot="prioritySla">Priority × SLA</button>
+                <button type="button" class="cat-tab" data-pivot="priorityAgeing">Priority × Ageing</button>
+                <button type="button" class="cat-tab" data-pivot="planner">Planner × Coding</button>
+                <button type="button" class="cat-tab" data-pivot="custom">Custom Pivot</button>
+              </div>
+            </div>
+
+            <div id="custom-pivot-builder" class="filter-sort-panel no-print" hidden>
+              <div class="filter-row">
+                <span class="filter-tag">Custom Pivot:</span>
+                <select id="custom-pivot-row"></select>
+                <span class="muted-meta">×</span>
+                <select id="custom-pivot-col"></select>
+                <select id="custom-pivot-metric">
+                  <option value="count">Record Count</option>
+                  <option value="avgElapsed">Avg Elapsed to Closure (d)</option>
+                  <option value="avgAge">Avg Request Age (d)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table>
+                <thead id="pivot-head"></thead>
+                <tbody id="pivot-body"></tbody>
+                <tfoot id="pivot-foot"></tfoot>
+              </table>
+            </div>
+          </div>
+
+          <!-- Workspace Graph Customization Studio -->
+          <div class="card no-print" id="graph-studio-bar">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;">
+              <div>
+                <h2 style="font-size:1rem;">Graph Style Studio &amp; Report Exports</h2>
+                <p class="muted-meta">Roboto is enabled by default for crisp readability. Customize font weights, line thickness, colors, or export spacious PDF &amp; Excel reports.</p>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                <button type="button" id="btn-toggle-customizer" class="btn-secondary">Customize Fonts &amp; Colors</button>
+                <button type="button" id="btn-save-graph-style" class="btn-secondary">Save Style Defaults</button>
+                <button type="button" id="btn-save-graph-report" class="btn-secondary">Save Graph Report</button>
+                <button type="button" id="btn-export-graphs-pdf" class="btn-primary">Export Graphs PDF</button>
+              </div>
+            </div>
+
+            <div id="graph-customizer-panel" hidden style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border); display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:14px;">
+              <div class="form-field">
+                <label for="gc-font-family">Graph Font Family</label>
+                <select id="gc-font-family" class="form-input">
+                  <option value="Roboto" selected>Roboto</option>
+                  <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
+                  <option value="DM Sans">DM Sans</option>
+                  <option value="Manrope">Manrope</option>
+                  <option value="JetBrains Mono">JetBrains Mono</option>
+                  <option value="Oswald">Oswald</option>
+                  <option value="Playfair Display">Playfair Display</option>
+                  <option value="Lora">Lora</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="gc-font-size">Font Size (px)</label>
+                <input type="number" id="gc-font-size" min="11" max="18" value="13" class="form-input tabular" />
+              </div>
+              <div class="form-field">
+                <label for="gc-font-weight">Text &amp; Number Weight</label>
+                <select id="gc-font-weight" class="form-input">
+                  <option value="400">Regular (400)</option>
+                  <option value="500" selected>Medium (500)</option>
+                  <option value="700">Bold (700)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="gc-line-width">Line Thickness (px)</label>
+                <input type="number" id="gc-line-width" min="1" max="6" value="3" class="form-input tabular" />
+              </div>
+              <div class="form-field">
+                <label for="gc-legend-pos">Legend Position</label>
+                <select id="gc-legend-pos" class="form-input">
+                  <option value="top">Top</option>
+                  <option value="bottom">Bottom</option>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Series Colors (Intake / Closed / On Time / Overdue)</label>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <input type="color" id="gc-color-intake" value="#4f46e5" title="Intake" />
+                  <input type="color" id="gc-color-closed" value="#06b6d4" title="Closed" />
+                  <input type="color" id="gc-color-ontime" value="#059669" title="On Time" />
+                  <input type="color" id="gc-color-overdue" value="#dc2626" title="Overdue" />
+                  <input type="color" id="gc-color-open" value="#d97706" title="Open" />
+                  <input type="color" id="gc-color-compliance" value="#7c3aed" title="SLA %" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5 Spacious Workspace Charts (Roboto, Airy Spacing) -->
+          <div class="charts-grid workspace-charts-grid">
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="title-monthly-line">Intake &amp; Closure — Line Graph</h3>
+                  <p id="chart1-scope-meta" class="muted-meta">Active Excel report exact dates</p>
+                </div>
+                <div class="chart-head-controls">
+                  <select id="type-monthly-line" class="no-print chart-type-select">
+                    <option value="line">Line</option>
+                    <option value="bar">Bar</option>
+                  </select>
+                  <div id="line-range-tabs" class="range-tabs no-print">
+                    <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
+                    <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
+                    <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
+                  </div>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-monthly-line"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="title-workctr-bar">Work Center SLA Split — Stacked Bar Graph</h3>
+                  <p id="chart2-scope-meta" class="muted-meta">On Time + Overdue + Open = Exact WorkCtr total</p>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-workctr-bar"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="title-weekly-vol">Weekly &amp; Daily Operations Volume</h3>
+                  <p id="chart3-scope-meta" class="muted-meta">Intake, Closed, and Overdue breakdown</p>
+                </div>
+                <div class="chart-head-controls">
+                  <select id="type-weekly-vol" class="no-print chart-type-select">
+                    <option value="bar">Bar</option>
+                    <option value="line">Line</option>
+                  </select>
+                  <div id="weekly-range-tabs" class="range-tabs no-print">
+                    <button type="button" class="range-btn" data-range="lastWeek">Last Week</button>
+                    <button type="button" class="range-btn active" data-range="lastMonth">Last Month</button>
+                    <button type="button" class="range-btn" data-range="threeMonths">3 Months</button>
+                    <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
+                  </div>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-weekly"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="title-sla-comp">SLA Compliance Rate %</h3>
+                  <p id="chart4-scope-meta" class="muted-meta">On Time vs. Overdue volume paired with SLA % trend</p>
+                </div>
+                <div id="sla-range-tabs" class="range-tabs no-print">
+                  <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
+                  <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
+                  <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-monthly-sla"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card chart-card-wide">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="title-company-breakdown">Company / Work Center Brand Breakdown</h3>
+                  <p id="chart5-scope-meta" class="muted-meta">Automatically applies remembered AI company brand colors</p>
+                </div>
+                <select id="type-company-breakdown" class="no-print chart-type-select">
+                  <option value="bar">Bar</option>
+                  <option value="doughnut">Doughnut</option>
+                </select>
+              </div>
+              <div class="chart-canvas-wrap chart-canvas-wrap-lg">
+                <canvas id="chart-company-breakdown"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Conversion Satisfaction Confirmation Gate Modal -->
+  <div id="conversion-confirm-modal" class="confirm-modal-overlay no-print" hidden>
+    <div class="confirm-modal-card">
+      <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px;">
+        <div class="guide-icon-box" style="background:#f59e0b; color:#fff;">
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        </div>
+        <div>
+          <h2 style="font-size:1.05rem;">Confirm Excel Conversion</h2>
+          <p class="muted-meta">Review required before leaving Workspace</p>
+        </div>
+      </div>
+
+      <p style="font-size:0.84rem; line-height:1.5; margin: 10px 0 0;">
+        Are you done reviewing and satisfied with <strong id="confirm-modal-filename">this workbook</strong>?
+        If not, you cannot proceed to another section until you upload the correct file or confirm saving this one to History.
+      </p>
+
+      <div class="confirm-actions">
+        <button type="button" id="modal-btn-confirm-save" class="btn-confirm-save" style="justify-content:center; padding:10px 16px;">
+          ✓ Yes, I am Satisfied — Save to History &amp; Proceed
+        </button>
+        <button type="button" id="modal-btn-reject-reupload" class="btn-reject-reupload" style="justify-content:center; padding:10px 16px;">
+          ✕ No, Not Satisfied — Discard &amp; Upload Correct File
+        </button>
+        <button type="button" id="modal-btn-keep-reviewing" class="btn-secondary" style="justify-content:center;">
+          Stay Here &amp; Keep Reviewing
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Row Inspector Modal -->
+  <div id="row-modal" class="row-modal-overlay no-print" hidden>
+    <div class="row-modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding-bottom:10px; border-bottom:1px solid var(--border);">
+        <h3 id="row-modal-title">Row Details</h3>
+        <button type="button" id="row-modal-close" class="btn-sm">Close ✕</button>
+      </div>
+      <div id="row-modal-body" class="row-modal-grid"></div>
+    </div>
+  </div>
+
+  <!-- Embedded AI System Helper Drawer -->
+  <div id="ai-helper-drawer" class="ai-drawer no-print" hidden>
+    <div class="ai-drawer-head">
+      <div>
+        <strong style="font-size:0.84rem;">AI System Helper</strong>
+        <div style="font-size:0.68rem; color:#a1a1aa;">Advice &amp; step-by-step system guides</div>
+      </div>
+      <button type="button" id="ai-helper-close" class="btn-sm" style="background:#18181b; color:#fff; border-color:#3f3f46;">✕</button>
+    </div>
+    <div class="ai-quick-chips">
+      <button type="button" class="ai-chip" data-prompt="How do I upload 13k+ Excel rows?">Upload 13k+ rows</button>
+      <button type="button" class="ai-chip" data-prompt="Explain Pivot Grand Totals">Pivot totals</button>
+      <button type="button" class="ai-chip" data-prompt="How do I export filtered PDF and Excel?">Filtered Export</button>
+    </div>
+    <div id="ai-helper-messages" class="ai-messages">
+      <div class="ai-msg bot">Hi! I am your LedgerGrid Ops Helper. Ask me how to upload Excel workbooks, use column filters, multi-sort, or export PDF/Excel reports.</div>
+    </div>
+    <form id="ai-helper-form" class="ai-form">
+      <input type="text" id="ai-helper-input" class="form-input" style="flex:1;" placeholder="Ask for guidance..." />
+      <button type="submit" class="btn-primary btn-sm-primary">Send</button>
+    </form>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/common.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/reports.js') }}"></script>
+</body>
+</html>

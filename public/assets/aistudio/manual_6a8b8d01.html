@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerGrid Ops — User Manual</title>
+  <meta name="description" content="Step-by-step operations manual for LedgerGrid Excel ingestion, conversion review lock, pivot tables, customizable graphs, and Gemini AI." />
+  <meta property="og:title" content="LedgerGrid Ops — User Manual" />
+  <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+</head>
+<body>
+  <div class="layout" id="app-layout">
+    <aside class="sidebar no-print" id="sidebar">
+      <div class="sidebar-top">
+        <div>
+          <div class="brand">LedgerGrid Ops</div>
+          <span class="brand-sub">Work Order &amp; SLA Analytics</span>
+        </div>
+        <nav class="nav">
+          <a href="/reports" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            <span>Workspace &amp; Pivots</span>
+          </a>
+          <a href="/custom-charts" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
+            <span>Custom Charts</span>
+          </a>
+          <a href="/" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>History &amp; Exports</span>
+          </a>
+          <a href="/manual" class="nav-link active">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>User Manual</span>
+          </a>
+          <a href="/profile" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>Personal Information</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="ai-helper-trigger" class="ai-trigger-btn">
+          <span style="display:inline-flex; align-items:center; gap:7px;">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+            <span>AI System Helper</span>
+          </span>
+          <span class="ai-badge-dot"></span>
+        </button>
+        <a href="/profile" class="user-avatar-card">
+          <div class="avatar-circle" id="sidebar-avatar-circle">U</div>
+          <div class="user-avatar-meta">
+            <span class="user-avatar-name" id="sidebar-avatar-name">Your Profile</span>
+            <span class="user-avatar-role" id="sidebar-avatar-role">Personal Info &amp; Vault</span>
+          </div>
+        </a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-toggle" class="icon-btn" aria-label="Toggle sidebar">☰</button>
+          <nav class="top-nav">
+            <a href="/reports" class="top-nav-link">Workspace</a>
+            <a href="/custom-charts" class="top-nav-link">Custom Charts</a>
+            <a href="/" class="top-nav-link">History</a>
+            <a href="/manual" class="top-nav-link active">User Manual</a>
+            <a href="/profile" class="top-nav-link">Personal Info</a>
+          </nav>
+        </div>
+
+        <input type="search" id="manual-search" class="top-search" placeholder="Search user manual topics..." />
+
+        <div class="topbar-actions">
+          <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode">☾</button>
+        </div>
+      </header>
+
+      <section class="content fade-in">
+        <div class="card manual-hero">
+          <div style="max-width:680px;">
+            <div class="manual-badge-pill">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+              <span>Step-by-Step Interactive Guide</span>
+            </div>
+            <h1>LedgerGrid Operations — User Manual</h1>
+            <p class="subtitle">Follow the arrow-connected workflow below or click any step card to jump straight to its detailed instructions on this page.</p>
+          </div>
+          <div class="manual-spec-box">
+            <div class="step-icon-box" style="background:var(--primary); color:var(--primary-fg);">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h2M8 17h2M14 13h2M14 17h2"/></svg>
+            </div>
+            <div>
+              <strong>Supported Workbooks</strong>
+              <div class="muted-meta tabular">.xlsx · .csv (100 MB / 126k+ rows)</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="border-width:2px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+            <h2 style="font-size:0.95rem;">System Workflow Map — Click Any Step to Highlight Guide</h2>
+            <span class="muted-meta">Hover steps to preview colors</span>
+          </div>
+
+          <div class="workflow-strip">
+            <button type="button" class="workflow-step hover-slate" data-manual-target="card-login">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                </div>
+                <span class="workflow-num">STEP 01</span>
+              </div>
+              <strong style="font-size:0.86rem;">Login, Gmail &amp; Security</strong>
+              <div class="workflow-step-foot">
+                <span>3-Input + Alerts</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-sky" data-manual-target="card-upload">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+                <span class="workflow-num">STEP 02</span>
+              </div>
+              <strong style="font-size:0.86rem;">Upload Excel / CSV</strong>
+              <div class="workflow-step-foot">
+                <span>13k–126k+ rows</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-emerald" data-manual-target="card-grid">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v18M3 9h18M3 15h18"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+                </div>
+                <span class="workflow-num">STEP 03</span>
+              </div>
+              <strong style="font-size:0.86rem;">Dropdowns, Search &amp; Grid</strong>
+              <div class="workflow-step-foot">
+                <span>Columns A–AN + Filter</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-amber" data-manual-target="card-pivots">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="16" y1="14" x2="16" y2="18"/><path d="M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></svg>
+                </div>
+                <span class="workflow-num">STEP 04</span>
+              </div>
+              <strong style="font-size:0.86rem;">Verify Pivot Tables</strong>
+              <div class="workflow-step-foot">
+                <span>100% Grand Total match</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-violet" data-manual-target="card-graphs">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+                </div>
+                <span class="workflow-num">STEP 05</span>
+              </div>
+              <strong style="font-size:0.86rem;">Review Date Graphs</strong>
+              <div class="workflow-step-foot">
+                <span>Roboto Spacious Charts</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-indigo" data-manual-target="card-custom-charts">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                </div>
+                <span class="workflow-num">STEP 06</span>
+              </div>
+              <strong style="font-size:0.86rem;">Custom Charts Studio</strong>
+              <div class="workflow-step-foot">
+                <span>4-Step Builder + Logos</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-rose" data-manual-target="card-exports">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+                </div>
+                <span class="workflow-num">STEP 07</span>
+              </div>
+              <strong style="font-size:0.86rem;">History &amp; Exports</strong>
+              <div class="workflow-step-foot">
+                <span>Batch Diff + PDF/XLSX</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+
+            <div class="workflow-arrow" aria-hidden="true">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </div>
+
+            <button type="button" class="workflow-step hover-teal" data-manual-target="card-profile">
+              <div class="workflow-step-top">
+                <div class="step-icon-box">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                </div>
+                <span class="workflow-num">STEP 08</span>
+              </div>
+              <strong style="font-size:0.86rem;">Profile, Vault &amp; Music</strong>
+              <div class="workflow-step-foot">
+                <span>Password, Files &amp; OST</span>
+                <svg class="btn-svg workflow-arrow-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <div class="manual-grid" id="manual-cards-grid">
+          <article class="card manual-card hover-slate" id="card-login">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </div>
+              <div>
+                <h3>01. Protected Login, Account Creation &amp; Gmail Alerts</h3>
+                <p class="subtitle">Every session starts with 3-input verification, strict validation checklists, recovery codes, and automatic intrusion warnings.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span><strong>Sign In (3 Inputs):</strong> Enter your Username (3–50 letters, NO numbers), your registered <strong>@gmail.com</strong> email, and your Password. Wrong fields show a red highlight bar.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span><strong>Create Account &amp; Forgot Password:</strong> Follow the live password checklist (8+ chars, uppercase, lowercase, special symbol) or recover access via a 6-digit Gmail verification code.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span><strong>3-Attempt Alert &amp; Back-Button Lock:</strong> After 3 wrong sign-in tries, a Gmail security alert is triggered. Signing out locks browser Back navigation immediately.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-sky" id="card-upload">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </div>
+              <div>
+                <h3>02. Upload 13k+ Excel Workbooks &amp; Review Lock</h3>
+                <p class="subtitle">Workspace opens clean and empty until you upload your workbook, then locks navigation until you confirm you are satisfied.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Open Workspace and upload any <strong>.xlsx</strong>, <strong>.xlsm</strong>, or <strong>.csv</strong> workbook (supports 13,000–126,000+ rows).</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Multi-sheet workbooks automatically pick the <strong>Raw Data</strong> sheet and display a live progress bar while parsing.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span>Inspect your conversion first: click <strong>Satisfied — Save to History</strong> or <strong>Upload a New File</strong> once verified.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-emerald" id="card-grid">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+              </div>
+              <div>
+                <h3>03. Data Type Dropdown, Search &amp; 500-Row Grid</h3>
+                <p class="subtitle">Switch column groups cleanly via dropdowns and search saved reports or specific rows across Columns A–AN.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Use the <strong>Data Type / Columns</strong> dropdown to jump between Area, WorkCtr, Notification Dates, System/User Status, or All Columns A–AN.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Use the <strong>Excel Category Filter</strong> dropdown or <strong>Filter Values ▾</strong> popover, and search reports via the top search bar.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span>Click any row to inspect all 40 columns in one modal, or click <strong>Export Filtered Excel / PDF</strong> to export only matching rows.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-amber" id="card-pivots">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+              </div>
+              <div>
+                <h3>04. Five Reconciled Pivot Summary Tables</h3>
+                <p class="subtitle">Cross-tabulated SLA summaries where Row Totals, Column Totals, and Grand Total always reconcile 100%.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Switch tabs between <strong>WorkCtr × SLA</strong>, <strong>Priority × SLA</strong>, <strong>Priority × Ageing</strong>, and <strong>Planner × Coding</strong>.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Use <strong>Custom Pivot</strong> to pick any Row column, Column header, and Metric (Count, Avg Elapsed, or Avg Request Age).</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span>Excess rows and columns fold cleanly into <strong>Other</strong> buckets so zero rows are ever dropped from Grand Total.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-violet" id="card-graphs">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+              </div>
+              <div>
+                <h3>05. Spacious Roboto Workspace &amp; History Graphs</h3>
+                <p class="subtitle">Every chart reads strictly from your uploaded Excel workbook dates and exact SLA totals using roomy Roboto typography.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span><strong>Workspace Graphs</strong> visualize ONLY the active Excel workbook: Intake &amp; Closure Line (with shaded area fill), WorkCtr Stacked Bar, Weekly Volume, and SLA %.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Toggle <strong>Last Week</strong>, <strong>Last Month</strong>, <strong>6 Months</strong>, or <strong>Full Year</strong> and customize fonts, colors, and legend spacing via Graph Style Studio.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span><strong>History Graphs</strong> aggregate totals across ALL saved reports and let you compare timelines across batches.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-indigo" id="card-custom-charts">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              </div>
+              <div>
+                <h3>06. Custom Charts Studio (4-Step Builder &amp; Logos)</h3>
+                <p class="subtitle">Build tailored charts in Custom Charts with company brand colors, vector icons, and repeatable entries.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Choose <strong>Chart Type</strong> (Line, Bar, Horizontal Bar, Pie, Donut) and enter your <strong>Report Name</strong>.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Define <strong>Variables / Companies</strong> with custom #hex colors, preset vector icons, or logo uploads.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span>Add <strong>Date (optional)</strong>, <strong>Company (optional)</strong>, and <strong>Value</strong> repeatedly using <strong>+ Add More to Graph</strong>, then save &amp; export PDF.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-rose" id="card-exports">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+              </div>
+              <div>
+                <h3>07. History Archive, Batch Diff &amp; PDF/Excel Exports</h3>
+                <p class="subtitle">Compare two saved workbooks side by side and generate formatted multi-sheet Excel and PDF reports.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Click Today, Past 7 Days, or Past 30 Days KPI cards in History to filter saved batches right inside History.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span>Use <strong>Batch-to-Batch Diff Comparison</strong> to compare KPI deltas, Notification ID changes, and WorkCtr SLA shifts.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span>Click <strong>Print PDF</strong> or <strong>Convert to Excel Report</strong> on any confirmed batch for executive reports.</span></li>
+            </ul>
+          </article>
+
+          <article class="card manual-card hover-teal" id="card-profile">
+            <div class="manual-card-head">
+              <div class="guide-icon-box">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
+              </div>
+              <div>
+                <h3>08. Personal Info, Password, Vault &amp; Focus Player</h3>
+                <p class="subtitle">Manage your badge, rotate your account password, store Pictures/PDFs/Word docs, and listen to calm game soundtracks.</p>
+              </div>
+            </div>
+            <ul class="manual-steps-list">
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span><strong>Profile &amp; Change Password:</strong> Update your operator photo, contact details, or use the <strong>Change Password</strong> button anytime.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">→</span><span><strong>Document Vault:</strong> Drop Pictures, PDFs, or Word files with instant inline preview for pictures &amp; PDFs and 1-click downloads.</span></li>
+              <li class="manual-step-item"><span class="bullet-arrow">✓</span><span><strong>Mini Focus Player &amp; 54-FAQ Helper:</strong> Stream calm Undertale, Deltarune, or Minecraft playlists or search YouTube below, or ask the AI Helper anytime.</span></li>
+            </ul>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Embedded AI System Helper Drawer -->
+  <div id="ai-helper-drawer" class="ai-drawer no-print" hidden>
+    <div class="ai-drawer-head">
+      <div>
+        <strong style="font-size:0.84rem;">AI System Helper</strong>
+        <div style="font-size:0.68rem; color:#a1a1aa;">Advice &amp; step-by-step system guides</div>
+      </div>
+      <button type="button" id="ai-helper-close" class="btn-sm" style="background:#18181b; color:#fff; border-color:#3f3f46;">✕</button>
+    </div>
+    <div class="ai-quick-chips">
+      <button type="button" class="ai-chip" data-prompt="How do I upload 13k+ Excel rows?">Upload 13k+ rows</button>
+      <button type="button" class="ai-chip" data-prompt="Explain Pivot Grand Totals">Pivot totals</button>
+      <button type="button" class="ai-chip" data-prompt="How does Batch-to-Batch Diff work?">Batch Diff</button>
+    </div>
+    <div id="ai-helper-messages" class="ai-messages">
+      <div class="ai-msg bot">Hi! Ask me for step-by-step advice on any page of LedgerGrid Ops.</div>
+    </div>
+    <form id="ai-helper-form" class="ai-form">
+      <input type="text" id="ai-helper-input" class="form-input" style="flex:1;" placeholder="Ask for guidance..." />
+      <button type="submit" class="btn-primary btn-sm-primary">Send</button>
+    </form>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/common.js') }}"></script>
+  <script nonce="{{ csp_nonce }}">
+    document.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('.workflow-step[data-manual-target]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.workflow-step').forEach((b) => b.classList.remove('is-selected'));
+          document.querySelectorAll('.manual-card').forEach((c) => c.classList.remove('is-highlighted'));
+          btn.classList.add('is-selected');
+          const target = document.getElementById(btn.dataset.manualTarget);
+          if (target) {
+            target.classList.add('is-highlighted');
+            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        });
+      });
+
+      document.getElementById('manual-search')?.addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        document.querySelectorAll('#manual-cards-grid .manual-card').forEach((card) => {
+          card.hidden = q ? !card.textContent.toLowerCase().includes(q) : false;
+        });
+      });
+    });
+  </script>
+</body>
+</html>

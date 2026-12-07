@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerGrid Ops — Custom Charts Studio</title>
+  <meta name="description" content="4-step Custom Chart Builder with company brand colors, icons, logo uploads, repeatable date/value entries, PNG &amp; PDF exports." />
+  <meta property="og:title" content="LedgerGrid Ops — Custom Charts Studio" />
+  <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+</head>
+<body>
+  <div class="layout" id="app-layout">
+    <aside class="sidebar no-print" id="sidebar">
+      <div class="sidebar-top">
+        <div>
+          <div class="brand">LedgerGrid Ops</div>
+          <span class="brand-sub">Work Order &amp; SLA Analytics</span>
+        </div>
+        <nav class="nav">
+          <a href="/reports" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            <span>Workspace &amp; Pivots</span>
+          </a>
+          <a href="/custom-charts" class="nav-link active">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
+            <span>Custom Charts</span>
+          </a>
+          <a href="/" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>History &amp; Exports</span>
+          </a>
+          <a href="/manual" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>User Manual</span>
+          </a>
+          <a href="/profile" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>Personal Information</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="ai-helper-trigger" class="ai-trigger-btn">
+          <span style="display:inline-flex; align-items:center; gap:7px;">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+            <span>AI System Helper</span>
+          </span>
+          <span class="ai-badge-dot"></span>
+        </button>
+        <a href="/profile" class="user-avatar-card">
+          <div class="avatar-circle" id="sidebar-avatar-circle">U</div>
+          <div class="user-avatar-meta">
+            <span class="user-avatar-name" id="sidebar-avatar-name">Your Profile</span>
+            <span class="user-avatar-role" id="sidebar-avatar-role">Personal Info &amp; Vault</span>
+          </div>
+        </a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-toggle" class="icon-btn" aria-label="Toggle sidebar">☰</button>
+          <nav class="top-nav">
+            <a href="/reports" class="top-nav-link">Workspace</a>
+            <a href="/custom-charts" class="top-nav-link active">Custom Charts</a>
+            <a href="/" class="top-nav-link">History</a>
+            <a href="/manual" class="top-nav-link">User Manual</a>
+            <a href="/profile" class="top-nav-link">Personal Info</a>
+          </nav>
+        </div>
+
+        <input type="search" id="custom-charts-search" class="top-search" placeholder="Search saved custom charts or variables..." />
+
+        <div class="topbar-actions">
+          <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode">☾</button>
+          <button type="button" id="btn-export-all-custom-pdf" class="btn-primary">Export Custom Charts PDF</button>
+        </div>
+      </header>
+
+      <section class="content fade-in">
+        <div class="card manual-hero">
+          <div>
+            <div class="manual-badge-pill" style="color:#6366f1;">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
+              <span>Dedicated 4-Step Chart Studio</span>
+            </div>
+            <h1>Custom Charts Builder &amp; Company Brand Rules</h1>
+            <p class="subtitle">Build custom reports step by step: choose chart type, name your report, pick variables/companies with colors &amp; icons, and add repeatable date/value entries.</p>
+          </div>
+          <div id="cc-studio-notice" class="feedback status-ontime" hidden>Saved!</div>
+        </div>
+
+        <!-- 4-Step Custom Chart Builder + Live Chart Preview -->
+        <div class="custom-builder-layout">
+          <div class="card" style="display:flex; flex-direction:column; gap:16px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div>
+                <h2 id="builder-heading" style="font-size:1rem;">4-Step Custom Chart Builder</h2>
+                <p class="muted-meta">Follow Steps 1 to 4, then click "+ Add More to Graph" for as many points as you need.</p>
+              </div>
+              <button type="button" id="btn-reset-builder" class="btn-sm">Reset Builder</button>
+            </div>
+
+            <!-- Step 1: Chart Type -->
+            <div class="builder-step-box">
+              <div class="builder-step-label">STEP 1 — TYPE OF GRAPH OR CHART</div>
+              <div class="custom-type-grid" id="cm-type-grid">
+                <button type="button" class="custom-type-btn" data-chart-type="line">Line Chart</button>
+                <button type="button" class="custom-type-btn active" data-chart-type="bar">Bar Chart</button>
+                <button type="button" class="custom-type-btn" data-chart-type="horizontalBar">Horizontal Bar</button>
+                <button type="button" class="custom-type-btn" data-chart-type="pie">Pie Chart</button>
+                <button type="button" class="custom-type-btn" data-chart-type="doughnut">Donut Chart</button>
+              </div>
+            </div>
+
+            <!-- Step 2: Report Name -->
+            <div class="builder-step-box">
+              <div class="builder-step-label">STEP 2 — NAME OF THE REPORT</div>
+              <div class="form-grid-2" style="margin-top:6px;">
+                <div class="form-field">
+                  <label for="cm-report-name">Report Title</label>
+                  <input type="text" id="cm-report-name" class="form-input" placeholder="e.g. Q3 Overdue Summary by Company" />
+                </div>
+                <div class="form-field">
+                  <label for="cm-report-notes">Notes / Subtitle (optional)</label>
+                  <input type="text" id="cm-report-notes" class="form-input" placeholder="Optional scope or remarks" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 3: Variables / Companies + Colors & Icons -->
+            <div class="builder-step-box">
+              <div class="builder-step-label">STEP 3 — VARIABLES / COMPANIES, COLORS &amp; ICONS</div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-top:8px;">
+                <div class="form-field" style="flex:1; min-width:160px;">
+                  <label for="cm-var-name">Company or Variable Name</label>
+                  <input type="text" id="cm-var-name" class="form-input" placeholder="e.g. ABC Corp, Overdue SLA, Electrical" />
+                </div>
+                <div class="form-field">
+                  <label for="cm-var-color">Color</label>
+                  <input type="color" id="cm-var-color" value="#dc2626" style="height:32px; width:48px; padding:2px; border-radius:7px; border:1px solid var(--border);" />
+                </div>
+                <div class="form-field" style="min-width:140px;">
+                  <label for="cm-var-icon">Preset Icon</label>
+                  <select id="cm-var-icon" class="form-input">
+                    <option value="settings">Settings (Gear)</option>
+                    <option value="building">Building</option>
+                    <option value="factory">Factory</option>
+                    <option value="shield">Shield</option>
+                    <option value="zap">Energy</option>
+                    <option value="wrench">Wrench</option>
+                    <option value="truck">Fleet</option>
+                    <option value="star">Star</option>
+                    <option value="flame">Flame</option>
+                    <option value="award">Award</option>
+                    <option value="briefcase">Briefcase</option>
+                    <option value="crown">Crown</option>
+                    <option value="cpu">Tech</option>
+                    <option value="globe">Globe</option>
+                    <option value="target">Target</option>
+                  </select>
+                </div>
+                <label class="btn-secondary" style="height:32px;">
+                  <span>Logo PNG</span>
+                  <input type="file" id="cm-var-logo" accept="image/*" hidden />
+                </label>
+                <button type="button" id="cm-add-var-btn" class="btn-primary" style="height:32px;">+ Add Variable</button>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:8px;">
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.74rem; font-weight:600; cursor:pointer;">
+                  <input type="checkbox" id="cm-save-rule-chk" checked />
+                  <span>Save this company's color &amp; icon automatically for future charts</span>
+                </label>
+                <span id="cm-rule-match-hint" class="muted-meta" hidden></span>
+              </div>
+              <div id="cm-var-list" class="var-chips-list"></div>
+              <div id="cm-remembered-quick" class="muted-meta" style="margin-top:8px;"></div>
+            </div>
+
+            <!-- Step 4: Repeatable Date (Optional) + Company/Variable (Optional) + Value -->
+            <div class="builder-step-box">
+              <div class="builder-step-label">STEP 4 — ADD DATA POINTS TO GRAPH (REPEATABLE)</div>
+              <div style="display:flex; flex-wrap:wrap; gap:14px; margin:8px 0;">
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.76rem; font-weight:600; cursor:pointer;">
+                  <input type="checkbox" id="cm-skip-date" />
+                  <span>Skip Date / Month / Year</span>
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.76rem; font-weight:600; cursor:pointer;">
+                  <input type="checkbox" id="cm-skip-company" />
+                  <span>Skip Company / Variable</span>
+                </label>
+              </div>
+
+              <div class="form-grid-2" style="margin-top:4px;">
+                <div class="form-field" id="cm-date-fields-wrap" style="grid-column:1 / -1;">
+                  <label>Starting Month, Day &amp; Year</label>
+                  <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                    <select id="cm-entry-month" class="form-input" style="min-width:110px;">
+                      <option value="01">Jan (01)</option><option value="02">Feb (02)</option><option value="03">Mar (03)</option>
+                      <option value="04">Apr (04)</option><option value="05">May (05)</option><option value="06">Jun (06)</option>
+                      <option value="07">Jul (07)</option><option value="08">Aug (08)</option><option value="09">Sep (09)</option>
+                      <option value="10">Oct (10)</option><option value="11">Nov (11)</option><option value="12">Dec (12)</option>
+                    </select>
+                    <input type="number" id="cm-entry-day" min="1" max="31" value="1" class="form-input tabular" style="width:84px;" placeholder="Day" />
+                    <input type="number" id="cm-entry-year" min="1990" max="2100" value="2026" class="form-input tabular" style="width:100px;" placeholder="Year" />
+                  </div>
+                </div>
+
+                <div class="form-field" id="cm-company-select-wrap">
+                  <label for="cm-entry-var">Company / Variable (from Step 3)</label>
+                  <select id="cm-entry-var" class="form-input"></select>
+                </div>
+
+                <div class="form-field">
+                  <label for="cm-entry-value">Value / Amount</label>
+                  <input type="number" step="any" id="cm-entry-value" class="form-input tabular" placeholder="e.g. 42" />
+                </div>
+
+                <div class="form-field" style="grid-column:1 / -1;">
+                  <label for="cm-entry-label">Custom Point Label (optional fallback if skipping date/company)</label>
+                  <input type="text" id="cm-entry-label" class="form-input" placeholder="Auto-generated from Date + Company if blank" />
+                </div>
+              </div>
+
+              <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-top:12px;">
+                <button type="button" id="cm-add-entry-btn" class="btn-secondary">+ Add More to Graph</button>
+                <button type="button" id="cm-save-chart-btn" class="btn-primary">Save Custom Chart</button>
+              </div>
+
+              <div id="cm-entries-list" class="var-chips-list" style="margin-top:10px;"></div>
+            </div>
+          </div>
+
+          <!-- Live Preview Card -->
+          <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:12px;">
+            <div>
+              <div class="card-header" style="margin-bottom:6px;">
+                <div>
+                  <h2 id="cm-preview-title" style="font-size:1rem;">Live Custom Chart Preview</h2>
+                  <p id="cm-preview-sub" class="muted-meta">Add variables and data points to preview live colors &amp; canvas icons.</p>
+                </div>
+                <button type="button" id="cm-download-preview-png" class="btn-sm">PNG</button>
+              </div>
+              <div style="position:relative; height:360px;">
+                <canvas id="cm-preview-canvas"></canvas>
+              </div>
+            </div>
+            <div id="cm-preview-legend" class="var-chips-list"></div>
+          </div>
+        </div>
+
+        <!-- Remembered Company Brand Rules Manager -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 style="font-size:1rem;">Remembered Company Brand Colors &amp; Icons</h2>
+              <p class="muted-meta">Saved rules automatically apply whenever you type or use that company in Custom Charts and Workspace (or teach the AI drawer).</p>
+            </div>
+            <button type="button" id="cm-open-ai-btn" class="btn-secondary">Teach via AI Chat</button>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+            <input type="text" id="cc-name-input" placeholder="Company (e.g. ABC)" class="form-input" style="max-width:200px;" />
+            <input type="color" id="cc-color-input" value="#dc2626" style="height:32px;" />
+            <select id="cc-icon-input" class="form-input" style="max-width:165px;">
+              <option value="settings">Settings (Gear) Icon</option>
+              <option value="building">Building Icon</option>
+              <option value="factory">Factory Icon</option>
+              <option value="shield">Shield Icon</option>
+              <option value="zap">Energy Icon</option>
+              <option value="wrench">Wrench Icon</option>
+              <option value="truck">Fleet Icon</option>
+              <option value="star">Star Icon</option>
+              <option value="flame">Flame Icon</option>
+              <option value="award">Award Icon</option>
+              <option value="briefcase">Briefcase Icon</option>
+              <option value="crown">Crown Icon</option>
+              <option value="cpu">Tech Icon</option>
+              <option value="globe">Global Icon</option>
+              <option value="target">Target Icon</option>
+            </select>
+            <label class="btn-secondary" style="height:32px;">
+              <span>Logo PNG</span>
+              <input type="file" id="cc-logo-input" accept="image/*" hidden />
+            </label>
+            <button type="button" id="cc-add-btn" class="btn-primary">Save Brand Rule</button>
+          </div>
+          <div id="cc-rules-list" class="var-chips-list" style="margin-top:10px;"></div>
+        </div>
+
+        <!-- Saved Custom Charts Gallery -->
+        <div>
+          <h2 style="font-size:1rem; margin-bottom:10px;">Saved Custom Charts Gallery</h2>
+          <div id="saved-custom-charts-grid" class="charts-grid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Embedded AI System Helper Drawer -->
+  <div id="ai-helper-drawer" class="ai-drawer no-print" hidden>
+    <div class="ai-drawer-head">
+      <div>
+        <strong style="font-size:0.84rem;">AI System Helper</strong>
+        <div style="font-size:0.68rem; color:#a1a1aa;">Advice &amp; 54-FAQ topic browser</div>
+      </div>
+      <button type="button" id="ai-helper-close" class="btn-sm" style="background:#18181b; color:#fff; border-color:#3f3f46;">✕</button>
+    </div>
+    <div class="ai-quick-chips"></div>
+    <div id="ai-helper-messages" class="ai-messages">
+      <div class="ai-msg bot">Hi! Ask me to remember company colors (e.g. "ABC is red, XYZ is black") or browse any FAQ topic above.</div>
+    </div>
+    <form id="ai-helper-form" class="ai-form">
+      <input type="text" id="ai-helper-input" class="form-input" style="flex:1;" placeholder="Ask for guidance..." />
+      <button type="submit" class="btn-primary btn-sm-primary">Send</button>
+    </form>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/common.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/custom_charts.js') }}"></script>
+</body>
+</html>

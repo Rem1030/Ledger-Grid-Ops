@@ -1,0 +1,21 @@
+# Copy to .env  (never commit .env, never put it inside /static)
+
+# Generate with:  python -c "import secrets; print(secrets.token_urlsafe(48))"
+FLASK_SECRET_KEY=kjAkjTX98iO7MEJZIXQhpr8Yf57NU8gnvvckpAZ2TPM_GWh8rHLaZaz1NhRlna8a
+    
+# "production" turns on Secure cookies + HSTS (requires HTTPS). Use "development" for http://127.0.0.1 testing.
+APP_ENV=development
+
+# Supabase -> Project Settings -> API Keys
+SUPABASE_URL=https://fwgblgbozklrkvlbtkes.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_9Ct6qy11NQUIFqFILLWdDw_WoCJ8gLW
+
+# Usernames are mapped to a private, never-shown email so Supabase Auth can store them.
+AUTH_EMAIL_DOMAIN=users.ledgergrid.example
+
+# Your existing AI helper key
+GEMINI_API_KEY=
+
+# Only set to 1 when running behind exactly one trusted reverse proxy (nginx/Caddy/Render...)
+TRUSTED_PROXY=0
+# Do NOT put the Supabase SECRET key here. create_user.py asks for it when you run it.

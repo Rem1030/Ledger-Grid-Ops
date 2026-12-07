@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerGrid Ops — History, Batch Comparison &amp; Saved Graph Reports</title>
+  <meta name="description" content="Review confirmed Excel report batches, compare SLA shifts side by side, reload customized graph snapshots, and export PDF &amp; Excel reports." />
+  <meta property="og:title" content="LedgerGrid Ops — History &amp; Batch Comparison" />
+  <meta property="og:description" content="Audit confirmed Excel batches, inspect SLA diffs, and reload customized graph reports." />
+  <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="layout" id="app-layout">
+    <aside class="sidebar no-print" id="sidebar">
+      <div class="sidebar-top">
+        <div>
+          <div class="brand">LedgerGrid Ops</div>
+          <span class="brand-sub">Work Order &amp; SLA Analytics</span>
+        </div>
+        <nav class="nav">
+          <a href="/reports" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            <span>Workspace &amp; Pivots</span>
+          </a>
+          <a href="/custom-charts" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
+            <span>Custom Charts</span>
+          </a>
+          <a href="/" class="nav-link active">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>History &amp; Exports</span>
+          </a>
+          <a href="/manual" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>User Manual</span>
+          </a>
+          <a href="/profile" class="nav-link">
+            <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>Personal Information</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="ai-helper-trigger" class="ai-trigger-btn">
+          <span style="display:inline-flex; align-items:center; gap:7px;">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+            <span>AI System Helper</span>
+          </span>
+          <span class="ai-badge-dot"></span>
+        </button>
+        <a href="/profile" class="user-avatar-card">
+          <div class="avatar-circle" id="sidebar-avatar-circle">U</div>
+          <div class="user-avatar-meta">
+            <span class="user-avatar-name" id="sidebar-avatar-name">Your Profile</span>
+            <span class="user-avatar-role" id="sidebar-avatar-role">Personal Info &amp; Vault</span>
+          </div>
+        </a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar no-print">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-toggle" class="icon-btn" aria-label="Toggle sidebar">☰</button>
+          <nav class="top-nav">
+            <a href="/reports" class="top-nav-link">Workspace</a>
+            <a href="/custom-charts" class="top-nav-link">Custom Charts</a>
+            <a href="/" class="top-nav-link active">History</a>
+            <a href="/manual" class="top-nav-link">User Manual</a>
+            <a href="/profile" class="top-nav-link">Personal Info</a>
+          </nav>
+        </div>
+
+        <input type="search" id="history-search" class="top-search" placeholder="Search uploaded history files..." />
+
+        <div class="topbar-actions">
+          <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode">☾</button>
+        </div>
+      </header>
+
+      <section class="content fade-in">
+        <div>
+          <h1>Report Ingestion, All-Batches Summary &amp; History</h1>
+          <p class="subtitle">Click Today, 7 Days, or 30 Days to filter saved reports right here in History, compare any two batches side by side, or export PDF and Excel reports.</p>
+        </div>
+
+        <!-- Interactive History Filter KPI Cards (Stays Inside History — Does NOT jump to Workspace!) -->
+        <div class="kpi-grid">
+          <button type="button" class="card kpi-card hover-sky" data-history-period="today" id="kpi-card-today">
+            <div class="kpi-label"><span>Uploaded Today</span><span>Filter Table ↓</span></div>
+            <div class="kpi-value tabular" id="today-count">0</div>
+            <div class="kpi-meta tabular" id="today-rows">0 segregated rows</div>
+          </button>
+          <button type="button" class="card kpi-card hover-emerald" data-history-period="week" id="kpi-card-week">
+            <div class="kpi-label"><span>Past 7 Days</span><span>Filter Table ↓</span></div>
+            <div class="kpi-value tabular" id="week-count">0</div>
+            <div class="kpi-meta tabular" id="week-rows">0 segregated rows</div>
+          </button>
+          <button type="button" class="card kpi-card hover-violet" data-history-period="month" id="kpi-card-month">
+            <div class="kpi-label"><span>Past 30 Days (Click again for All)</span><span>Filter Table ↓</span></div>
+            <div class="kpi-value tabular" id="month-count">0</div>
+            <div class="kpi-meta tabular" id="month-rows">0 segregated rows</div>
+          </button>
+        </div>
+
+        <!-- Batch-to-Batch Diff Comparison -->
+        <section id="batch-diff-panel" class="card diff-panel" hidden>
+          <div class="card-header" style="padding: 0 0 12px 0; border-bottom: 1px solid var(--border);">
+            <div>
+              <h2>Batch-to-Batch Diff Comparison</h2>
+              <p class="muted-meta">Compare volume, SLA compliance, overdue shifts, and Notification ID changes between any two confirmed workbooks</p>
+            </div>
+            <div class="chart-controls no-print">
+              <select id="diff-baseline"></select>
+              <button type="button" id="diff-swap-btn" class="btn-sm">⇄ Swap</button>
+              <select id="diff-target"></select>
+            </div>
+          </div>
+
+          <div id="diff-kpi-strip" class="diff-kpi-strip"></div>
+          <div id="diff-notif-strip" class="diff-notif-strip" hidden></div>
+
+          <div class="table-scroll" style="margin-top: 14px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Main WorkCtr</th>
+                  <th class="num">Baseline Rows</th>
+                  <th class="num">Target Rows</th>
+                  <th class="num">Volume Delta</th>
+                  <th class="num">Overdue Delta</th>
+                  <th class="num">Target SLA %</th>
+                </tr>
+              </thead>
+              <tbody id="diff-wc-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="card table-card">
+          <div class="card-header">
+            <div>
+              <h2>Confirmed Excel Batches in History</h2>
+              <span id="history-period-label" class="muted-meta">Showing all confirmed uploads</span>
+            </div>
+            <button type="button" id="history-show-all-btn" class="btn-sm no-print" hidden>Show All Batches</button>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>File Name</th>
+                  <th>Sheet</th>
+                  <th class="num">Rows</th>
+                  <th class="num">Columns</th>
+                  <th>Uploaded At</th>
+                  <th class="num no-print">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="recent-batches-body">
+                <tr><td colspan="6">Loading history...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="card-header">
+            <div>
+              <h2>Saved Customized Graph Reports</h2>
+              <span class="muted-meta">Snapshots with saved fonts, series colors, and company brand color memory</span>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Report Title</th>
+                  <th>Workbook</th>
+                  <th>Font</th>
+                  <th class="num">SLA %</th>
+                  <th>Saved At</th>
+                  <th class="num no-print">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="saved-graph-reports-body">
+                <tr><td colspan="6">No customized graph reports saved yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- All Saved Reports Summary + Timeline Graphs -->
+        <div id="history-graphs-section" hidden>
+          <div class="history-summary-banner" id="history-all-summary"></div>
+
+          <div class="charts-grid">
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3>All Saved Reports — Total &amp; SLA Comparison</h3>
+                  <p class="muted-meta">Combined &amp; per-file totals across every confirmed Excel workbook in History</p>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="history-static-chart"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="history-dynamic-title">Report Timeline — Dynamic Line Graph</h3>
+                  <p class="muted-meta" id="history-dynamic-subtitle">Exact dates from selected saved report</p>
+                </div>
+                <div class="chart-controls">
+                  <select id="history-graph-batch"></select>
+                  <select id="history-graph-year"></select>
+                  <select id="history-graph-type">
+                    <option value="line">Line</option>
+                    <option value="bar">Bar</option>
+                  </select>
+                  <select id="history-graph-granularity">
+                    <option value="lastWeek">Last Week</option>
+                    <option value="lastMonth">Last Month</option>
+                    <option value="monthly" selected>Full Year</option>
+                  </select>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="history-dynamic-chart"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Embedded AI System Helper Drawer -->
+  <div id="ai-helper-drawer" class="ai-drawer no-print" hidden>
+    <div class="ai-drawer-head">
+      <div>
+        <strong style="font-size:0.84rem;">AI System Helper</strong>
+        <div style="font-size:0.68rem; color:#a1a1aa;">Advice &amp; step-by-step system guides</div>
+      </div>
+      <button type="button" id="ai-helper-close" class="btn-sm" style="background:#18181b; color:#fff; border-color:#3f3f46;">✕</button>
+    </div>
+    <div class="ai-quick-chips">
+      <button type="button" class="ai-chip" data-prompt="How do I upload 13k+ Excel rows?">Upload 13k+ rows</button>
+      <button type="button" class="ai-chip" data-prompt="How does Batch-to-Batch Diff work?">Batch Diff guide</button>
+      <button type="button" class="ai-chip" data-prompt="How do I export filtered PDF and Excel?">Filtered Export</button>
+    </div>
+    <div id="ai-helper-messages" class="ai-messages">
+      <div class="ai-msg bot">Hi! I am your LedgerGrid Ops Helper. Ask me how to upload Excel workbooks, compare batches, or export PDF/Excel reports.</div>
+    </div>
+    <form id="ai-helper-form" class="ai-form">
+      <input type="text" id="ai-helper-input" class="form-input" style="flex:1;" placeholder="Ask for guidance..." />
+      <button type="submit" class="btn-primary btn-sm-primary">Send</button>
+    </form>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/common.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>
