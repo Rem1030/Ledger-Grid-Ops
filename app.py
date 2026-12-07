@@ -1,5 +1,6 @@
 import base64
 import csv
+import hashlib
 import hmac
 import html
 import io
@@ -10,6 +11,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import smtplib
 import sqlite3
 import textwrap
@@ -49,8 +51,11 @@ app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB cap for 13k+ row 
 # =====================================================================================
 # SECURITY / AUTH (Single-user password-only access)
 # =====================================================================================
-IS_PROD = os.environ.get("APP_ENV", "development").strip().lower() == "production"
-SERVER_BOOT_ID = secrets.token_urlsafe(12)
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV") or os.environ.get("NOW_REGION"))
+VERCEL_ENV = os.environ.get("VERCEL_ENV", "").strip().lower()
+IS_PROD = os.environ.get("APP_ENV", "development").strip().lower() == "production" or VERCEL_ENV == "production"
+IS_HTTPS = IS_PROD or VERCEL_ENV in ("production", "preview")
+_auth_epoch = os.environ.get("AUTH_EPOCH", "1").strip() or "1"
 
 _secret = os.environ.get("FLASK_SECRET_KEY", "")
 if len(_secret) < 32:
@@ -59,16 +64,19 @@ if len(_secret) < 32:
         'python -c "import secrets; print(secrets.token_urlsafe(48))" and put it in .env'
     )
 
+# Deterministic boot ID shared by all serverless workers using the same FLASK_SECRET_KEY (+ AUTH_EPOCH)
+SERVER_BOOT_ID = hashlib.sha256(f"{_secret}:boot:{_auth_epoch}".encode("utf-8")).hexdigest()[:16]
+
 app.config.update(
     SECRET_KEY=_secret,
-    SESSION_COOKIE_NAME="__Host-lg_session" if IS_PROD else "lg_session",
+    SESSION_COOKIE_NAME="__Host-lg_session" if IS_HTTPS else "lg_session",
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=IS_PROD,  
+    SESSION_COOKIE_SECURE=IS_HTTPS,  # True in production/preview (HTTPS only)
     SESSION_COOKIE_SAMESITE="Lax",
-    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),  
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),  # absolute session limit
 )
-if os.environ.get("TRUSTED_PROXY", "").strip() == "1":
-   
+if IS_VERCEL or os.environ.get("TRUSTED_PROXY", "").strip() == "1":
+    # Enable behind Vercel edge proxy or ONE reverse proxy you control (nginx, Caddy, Render, etc.)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 IDLE_TIMEOUT_SECONDS = 30 * 60
@@ -169,6 +177,12 @@ def is_trusted_host(host_value: str) -> bool:
         parsed_app = urlparse(app_url)
         if parsed_app.hostname:
             allowed.add(parsed_app.hostname.lower())
+    for vercel_env_host in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        v_raw = os.environ.get(vercel_env_host, "").strip()
+        if v_raw:
+            v_host = urlparse(v_raw if "://" in v_raw else f"https://{v_raw}").hostname
+            if v_host:
+                allowed.add(v_host.lower())
     for extra in os.environ.get("ALLOWED_HOSTS", "").split(","):
         cleaned = _extract_hostname(extra)
         if cleaned:
@@ -208,7 +222,9 @@ def is_same_origin() -> bool:
     if not origin:
         return False
     parsed = urlparse(origin)
-    return parsed.netloc == request.host and parsed.scheme == request.scheme
+    req_scheme = (request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or request.scheme).lower()
+    req_host = (request.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or request.host).lower()
+    return parsed.netloc.lower() == req_host and parsed.scheme.lower() == req_scheme
 
 
 def current_user() -> str | None:
@@ -298,7 +314,7 @@ def add_security_headers(resp):
     resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-    if IS_PROD:
+    if IS_HTTPS:
         resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     if request.endpoint != "static":
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0, private"
@@ -307,7 +323,11 @@ def add_security_headers(resp):
     return resp
 
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "reports.db")
+_BUNDLED_DB_PATH = os.path.join(os.path.dirname(__file__), "reports.db")
+_DEFAULT_DB_PATH = "/tmp/reports.db" if IS_VERCEL else _BUNDLED_DB_PATH
+DB_PATH = os.environ.get("SQLITE_DB_PATH", "").strip() or _DEFAULT_DB_PATH
+_DB_INIT_LOCK = threading.Lock()
+_DB_INITIALIZED_PATH: str | None = None
 
 PREFERRED_SHEET_NAMES = {"raw data", "raw_data", "data", "notifications"}
 
@@ -320,7 +340,25 @@ CATEGORY_DEFINITIONS = {
 }
 
 
+def _ensure_writable_db_ready() -> None:
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    if (
+        IS_VERCEL
+        and DB_PATH.startswith("/tmp/")
+        and not os.path.exists(DB_PATH)
+        and os.path.exists(_BUNDLED_DB_PATH)
+    ):
+        try:
+            shutil.copyfile(_BUNDLED_DB_PATH, DB_PATH)
+            os.chmod(DB_PATH, 0o600)
+        except OSError:
+            pass
+
+
 def get_db():
+    _ensure_writable_db_ready()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -329,6 +367,17 @@ def get_db():
 
 
 def init_db():
+    global _DB_INITIALIZED_PATH
+    if _DB_INITIALIZED_PATH == DB_PATH and os.path.exists(DB_PATH):
+        return
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED_PATH == DB_PATH and os.path.exists(DB_PATH):
+            return
+        _do_init_db()
+        _DB_INITIALIZED_PATH = DB_PATH
+
+
+def _do_init_db():
     with get_db() as conn:
         conn.execute(
             """
@@ -1756,7 +1805,7 @@ def api_auth_logout():
             conn.execute("INSERT OR IGNORE INTO revoked_sessions (sid, revoked_at) VALUES (?, ?)", (sid, time.time()))
     session.clear()
     resp = make_response(jsonify({"ok": True}))
-    resp.delete_cookie(app.config["SESSION_COOKIE_NAME"], path="/", httponly=True, samesite="Lax", secure=IS_PROD)
+    resp.delete_cookie(app.config["SESSION_COOKIE_NAME"], path="/", httponly=True, samesite="Lax", secure=IS_HTTPS)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0, private"
     return resp
 
