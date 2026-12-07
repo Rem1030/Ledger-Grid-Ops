@@ -63,12 +63,12 @@ app.config.update(
     SECRET_KEY=_secret,
     SESSION_COOKIE_NAME="__Host-lg_session" if IS_PROD else "lg_session",
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=IS_PROD,  # True in production (HTTPS only)
+    SESSION_COOKIE_SECURE=IS_PROD,  
     SESSION_COOKIE_SAMESITE="Lax",
-    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),  # absolute session limit
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),  
 )
 if os.environ.get("TRUSTED_PROXY", "").strip() == "1":
-    # Only enable when running behind ONE reverse proxy you control (nginx, Caddy, Render, etc.)
+   
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 IDLE_TIMEOUT_SECONDS = 30 * 60
@@ -140,6 +140,7 @@ TRUSTED_HOST_SUFFIXES = (
     ".usercontent.goog",
     ".web.app",
     ".firebaseapp.com",
+    ".vercel.app",
 )
 HOST_HEADER_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$")
 
