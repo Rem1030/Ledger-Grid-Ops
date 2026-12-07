@@ -1,5 +1,6 @@
 import base64
 import csv
+import gzip
 import hashlib
 import hmac
 import html
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import smtplib
 import sqlite3
+import tempfile
 import textwrap
 import threading
 import time
@@ -24,7 +26,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from itertools import chain, islice
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -827,82 +829,115 @@ def _extract_header_and_stream(row_iter):
     return raw_headers, data_stream
 
 
-def parse_uploaded_file(file_storage):
-    filename = file_storage.filename or "upload.xlsx"
+def _gunzip_bounded(raw_bytes: bytes, max_bytes: int = 100 * 1024 * 1024) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+        out = bytearray()
+        while True:
+            chunk = gz.read(256 * 1024)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(out) > max_bytes:
+                raise ValueError("Decompressed workbook exceeds 100 MB limit.")
+        return bytes(out)
+
+
+def parse_uploaded_file(file_storage, filename_override=None, file_path=None, is_gzip=False):
+    filename = os.path.basename(filename_override or (file_storage.filename if file_storage else "") or "upload.xlsx")
     lower = filename.lower()
     wb = None
+    csv_fh = None
 
-    if lower.endswith(".csv"):
-        raw_bytes = file_storage.read()
-        try:
-            text = raw_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw_bytes.decode("cp1252", errors="replace")
-        reader = csv.reader(io.StringIO(text))
-        raw_headers, raw_rows = _extract_header_and_stream(reader)
-        sheet_name = "Sheet1"
-    elif lower.endswith(".xlsx") or lower.endswith(".xlsm"):
-        file_bytes = file_storage.read()
-        wb = load_workbook(filename=io.BytesIO(file_bytes), read_only=True, data_only=True)
-        if not wb.sheetnames:
-            wb.close()
-            raise ValueError("The uploaded workbook contains no sheets.")
+    try:
+        if lower.endswith(".csv"):
+            if file_path is not None:
+                try:
+                    csv_fh = open(file_path, "r", encoding="utf-8-sig", newline="")
+                    csv_fh.read(4096)
+                    csv_fh.seek(0)
+                except UnicodeDecodeError:
+                    if csv_fh is not None:
+                        csv_fh.close()
+                    csv_fh = open(file_path, "r", encoding="cp1252", errors="replace", newline="")
+                reader = csv.reader(csv_fh)
+                raw_headers, raw_rows = _extract_header_and_stream(reader)
+            else:
+                raw_bytes = file_storage.read()
+                if is_gzip:
+                    raw_bytes = _gunzip_bounded(raw_bytes)
+                try:
+                    text = raw_bytes.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = raw_bytes.decode("cp1252", errors="replace")
+                reader = csv.reader(io.StringIO(text))
+                raw_headers, raw_rows = _extract_header_and_stream(reader)
+            sheet_name = "Sheet1"
+        elif lower.endswith(".xlsx") or lower.endswith(".xlsm"):
+            if file_path is not None:
+                wb = load_workbook(filename=file_path, read_only=True, data_only=True)
+            else:
+                file_bytes = file_storage.read()
+                if is_gzip:
+                    file_bytes = _gunzip_bounded(file_bytes)
+                wb = load_workbook(filename=io.BytesIO(file_bytes), read_only=True, data_only=True)
+            if not wb.sheetnames:
+                wb.close()
+                raise ValueError("The uploaded workbook contains no sheets.")
 
-        ws = None
-        for name in wb.sheetnames:
-            candidate = wb[name]
-            if not hasattr(candidate, "iter_rows"):
-                continue
-            if name.strip().lower() in PREFERRED_SHEET_NAMES:
-                ws = candidate
-                break
-        if ws is None:
-            best_ws = None
-            best_rows = -1
+            ws = None
             for name in wb.sheetnames:
                 candidate = wb[name]
                 if not hasattr(candidate, "iter_rows"):
                     continue
-                if hasattr(candidate, "reset_dimensions"):
-                    candidate.reset_dimensions()
-                max_r = getattr(candidate, "max_row", None) or 0
-                if max_r == 0:
-                    preview = list(islice(candidate.iter_rows(values_only=True), 5))
-                    max_r = len(preview)
-                if max_r > best_rows:
-                    best_rows = max_r
-                    best_ws = candidate
-            ws = best_ws or (wb.active if wb.active and hasattr(wb.active, "iter_rows") else None)
-        if ws is None:
-            wb.close()
-            raise ValueError("No readable data worksheet was found in this Excel file.")
+                if name.strip().lower() in PREFERRED_SHEET_NAMES:
+                    ws = candidate
+                    break
+            if ws is None:
+                best_ws = None
+                best_rows = -1
+                for name in wb.sheetnames:
+                    candidate = wb[name]
+                    if not hasattr(candidate, "iter_rows"):
+                        continue
+                    if hasattr(candidate, "reset_dimensions"):
+                        candidate.reset_dimensions()
+                    max_r = getattr(candidate, "max_row", None) or 0
+                    if max_r == 0:
+                        preview = list(islice(candidate.iter_rows(values_only=True), 5))
+                        max_r = len(preview)
+                    if max_r > best_rows:
+                        best_rows = max_r
+                        best_ws = candidate
+                ws = best_ws or (wb.active if wb.active and hasattr(wb.active, "iter_rows") else None)
+            if ws is None:
+                wb.close()
+                raise ValueError("No readable data worksheet was found in this Excel file.")
 
-        if hasattr(ws, "reset_dimensions"):
-            ws.reset_dimensions()
-        sheet_name = ws.title
-        row_iter = ws.iter_rows(values_only=True)
-        raw_headers, raw_rows = _extract_header_and_stream(row_iter)
-    elif lower.endswith(".xls"):
-        raise ValueError("Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.")
-    else:
-        raise ValueError("Unsupported format. Please upload .xlsx, .xlsm, or .csv.")
+            if hasattr(ws, "reset_dimensions"):
+                ws.reset_dimensions()
+            sheet_name = ws.title
+            row_iter = ws.iter_rows(values_only=True)
+            raw_headers, raw_rows = _extract_header_and_stream(row_iter)
+        elif lower.endswith(".xls"):
+            raise ValueError("Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.")
+        else:
+            raise ValueError("Unsupported format. Please upload .xlsx, .xlsm, or .csv.")
 
-    col_count = len(raw_headers)
-    used_keys = set()
-    keys = []
-    for i, h in enumerate(raw_headers):
-        base_key = re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") or f"col_{i + 1}"
-        key = base_key
-        suffix = 2
-        while key in used_keys:
-            key = f"{base_key}_{suffix}"
-            suffix += 1
-        used_keys.add(key)
-        keys.append(key)
+        col_count = len(raw_headers)
+        used_keys = set()
+        keys = []
+        for i, h in enumerate(raw_headers):
+            base_key = re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") or f"col_{i + 1}"
+            key = base_key
+            suffix = 2
+            while key in used_keys:
+                key = f"{base_key}_{suffix}"
+                suffix += 1
+            used_keys.add(key)
+            keys.append(key)
 
-    header_lowers = [h.lower() for h in raw_headers]
-    rows = []
-    try:
+        header_lowers = [h.lower() for h in raw_headers]
+        rows = []
         for row_vals in raw_rows:
             if not row_vals:
                 continue
@@ -919,6 +954,8 @@ def parse_uploaded_file(file_storage):
     finally:
         if wb is not None:
             wb.close()
+        if csv_fh is not None:
+            csv_fh.close()
 
     if not rows:
         raise ValueError("No populated data rows were found in the uploaded sheet.")
@@ -3583,21 +3620,56 @@ def api_export_pdf(batch_id: int):
     return send_file(buffer, as_attachment=True, download_name=f"{base_name}_{suffix}.pdf", mimetype="application/pdf")
 
 
-@app.route("/api/upload", methods=["POST"])
-def api_upload():
-    init_db()
-    if "file" not in request.files:
-        return jsonify({"error": "No file part provided"}), 400
-    f = request.files["file"]
-    if not f.filename:
-        return jsonify({"error": "Empty filename"}), 400
-    try:
-        parsed = parse_uploaded_file(f)
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    except Exception as exc:
-        return jsonify({"error": f"Unable to parse workbook: {exc}"}), 400
+UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+UPLOAD_TMP_ROOT = os.path.join(tempfile.gettempdir(), "lg_uploads")
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_TOTAL_CHUNKS = 200
 
+
+@app.errorhandler(413)
+def handle_payload_too_large(_err):
+    return jsonify({"error": "Upload failed (HTTP 413): File payload exceeds server or hosting gateway limit."}), 413
+
+
+def _cleanup_stale_upload_dirs():
+    try:
+        if not os.path.isdir(UPLOAD_TMP_ROOT):
+            return
+        cutoff = time.time() - 1800
+        for entry in os.listdir(UPLOAD_TMP_ROOT):
+            p = os.path.join(UPLOAD_TMP_ROOT, entry)
+            try:
+                if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _resolve_upload_dir(upload_id: str) -> str:
+    if not isinstance(upload_id, str) or not UPLOAD_ID_RE.fullmatch(upload_id):
+        raise ValueError("Invalid upload session identifier.")
+    os.makedirs(UPLOAD_TMP_ROOT, exist_ok=True)
+    real_root = os.path.realpath(UPLOAD_TMP_ROOT)
+    target = os.path.realpath(os.path.join(real_root, upload_id))
+    if not target.startswith(real_root + os.sep):
+        raise ValueError("Invalid upload directory path.")
+    return target
+
+
+def _validate_upload_ext(filename: str) -> str:
+    safe_name = os.path.basename((filename or "").strip())
+    lower = safe_name.lower()
+    if lower.endswith(".xls"):
+        raise ValueError("Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.")
+    if not (lower.endswith(".xlsx") or lower.endswith(".xlsm") or lower.endswith(".csv")):
+        raise ValueError("Unsupported format. Please upload .xlsx, .xlsm, or .csv.")
+    return safe_name
+
+
+def _save_pending_batch(parsed: dict) -> tuple[dict, int]:
     uploaded_at = datetime.now(timezone.utc).isoformat()
     rows_json_placeholder, rows_blob = serialize_rows(parsed["rows"])
     with get_db() as conn:
@@ -3622,20 +3694,146 @@ def api_upload():
         batch_id = cur.lastrowid
 
     return (
-        jsonify(
-            {
-                "id": batch_id,
-                "uploadedAt": uploaded_at,
-                "fileName": parsed["fileName"],
-                "sheetName": parsed["sheetName"],
-                "rowCount": parsed["rowCount"],
-                "columnCount": parsed["columnCount"],
-                "isConfirmed": False,
-                "columns": parsed["columns"],
-            }
-        ),
+        {
+            "id": batch_id,
+            "uploadedAt": uploaded_at,
+            "fileName": parsed["fileName"],
+            "sheetName": parsed["sheetName"],
+            "rowCount": parsed["rowCount"],
+            "columnCount": parsed["columnCount"],
+            "isConfirmed": False,
+            "columns": parsed["columns"],
+        },
         201,
     )
+
+
+@app.route("/api/upload", methods=["POST"])
+def api_upload():
+    init_db()
+    if "file" not in request.files:
+        return jsonify({"error": "No file part provided"}), 400
+    f = request.files["file"]
+    if not f.filename:
+        return jsonify({"error": "Empty filename"}), 400
+    is_gzip = (request.headers.get("X-Compressed", "").strip().lower() == "gzip")
+    try:
+        parsed = parse_uploaded_file(f, is_gzip=is_gzip)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Unable to parse workbook: {exc}"}), 400
+
+    payload, status = _save_pending_batch(parsed)
+    return jsonify(payload), status
+
+
+@app.route("/api/upload/chunk", methods=["POST"])
+def api_upload_chunk():
+    init_db()
+    _cleanup_stale_upload_dirs()
+    upload_id = request.headers.get("X-Upload-Id", "").strip()
+    raw_name = unquote(request.headers.get("X-File-Name", "").strip())
+    try:
+        chunk_index = int(request.headers.get("X-Chunk-Index", "-1"))
+        total_chunks = int(request.headers.get("X-Total-Chunks", "0"))
+    except ValueError:
+        return jsonify({"error": "Invalid chunk numbering headers."}), 400
+
+    if not (1 <= total_chunks <= MAX_TOTAL_CHUNKS) or not (0 <= chunk_index < total_chunks):
+        return jsonify({"error": "Chunk index out of allowed range."}), 400
+
+    try:
+        _validate_upload_ext(raw_name)
+        upload_dir = _resolve_upload_dir(upload_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    chunk_bytes = request.get_data(cache=False)
+    if not chunk_bytes or len(chunk_bytes) > MAX_CHUNK_BYTES:
+        return jsonify({"error": "Chunk payload is empty or exceeds per-chunk limit."}), 400
+
+    os.makedirs(upload_dir, exist_ok=True)
+    part_path = os.path.join(upload_dir, f"part_{chunk_index:05d}")
+    with open(part_path, "wb") as out_fh:
+        out_fh.write(chunk_bytes)
+
+    total_size = 0
+    for fn in os.listdir(upload_dir):
+        if fn.startswith("part_"):
+            try:
+                total_size += os.path.getsize(os.path.join(upload_dir, fn))
+            except OSError:
+                pass
+    if total_size > MAX_UPLOAD_BYTES:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        return jsonify({"error": "Combined upload exceeds 100 MB limit."}), 413
+
+    return jsonify({"ok": True, "chunkIndex": chunk_index, "receivedBytes": len(chunk_bytes)}), 200
+
+
+@app.route("/api/upload/complete", methods=["POST"])
+def api_upload_complete():
+    init_db()
+    body = request.get_json(silent=True) or {}
+    upload_id = str(body.get("uploadId", "")).strip()
+    raw_name = str(body.get("fileName", "")).strip()
+    try:
+        total_chunks = int(body.get("totalChunks", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid totalChunks value."}), 400
+
+    if not (1 <= total_chunks <= MAX_TOTAL_CHUNKS):
+        return jsonify({"error": "Invalid totalChunks range."}), 400
+
+    try:
+        safe_name = _validate_upload_ext(raw_name)
+        upload_dir = _resolve_upload_dir(upload_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    missing = [
+        idx
+        for idx in range(total_chunks)
+        if not os.path.isfile(os.path.join(upload_dir, f"part_{idx:05d}"))
+    ]
+    if missing:
+        return (
+            jsonify(
+                {
+                    "error": "Upload chunk missing on worker; retrying missing chunks.",
+                    "missingChunks": missing,
+                }
+            ),
+            409,
+        )
+
+    ext = os.path.splitext(safe_name)[1].lower()
+    assembled_path = os.path.join(upload_dir, f"assembled{ext}")
+    total_size = 0
+    try:
+        with open(assembled_path, "wb") as dst:
+            for idx in range(total_chunks):
+                part_path = os.path.join(upload_dir, f"part_{idx:05d}")
+                with open(part_path, "rb") as src:
+                    while True:
+                        buf = src.read(256 * 1024)
+                        if not buf:
+                            break
+                        total_size += len(buf)
+                        if total_size > MAX_UPLOAD_BYTES:
+                            raise ValueError("Combined upload exceeds 100 MB limit.")
+                        dst.write(buf)
+        parsed = parse_uploaded_file(None, filename_override=safe_name, file_path=assembled_path)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Unable to parse workbook: {exc}"}), 400
+    finally:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+
+    payload, status = _save_pending_batch(parsed)
+    return jsonify(payload), status
 
 
 if __name__ == "__main__":

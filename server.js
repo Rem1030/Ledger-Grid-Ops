@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -13,11 +14,14 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const DB_PATH = path.join(__dirname, 'reports.db');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION);
+const BUNDLED_DB_PATH = path.join(__dirname, 'reports.db');
+const DB_PATH =
+  String(process.env.SQLITE_DB_PATH || '').trim() ||
+  (IS_VERCEL ? '/tmp/reports.db' : BUNDLED_DB_PATH);
 const TEMPLATES_DIR = path.join(__dirname, 'templates');
 const STATIC_DIR = path.join(__dirname, 'static');
 
-const SERVER_BOOT_ID = crypto.randomBytes(12).toString('base64url');
 const IDLE_TIMEOUT_SECONDS = 30 * 60;
 const MAX_SESSION_SECONDS = 8 * 3600;
 const SINGLE_USER_NAME = 'Owner';
@@ -28,6 +32,12 @@ const SESSION_SECRET =
   process.env.FLASK_SECRET_KEY && process.env.FLASK_SECRET_KEY.length >= 32
     ? process.env.FLASK_SECRET_KEY
     : crypto.randomBytes(48).toString('base64url');
+const AUTH_EPOCH = String(process.env.AUTH_EPOCH || '1').trim() || '1';
+const SERVER_BOOT_ID = crypto
+  .createHmac('sha256', SESSION_SECRET)
+  .update(`boot:${AUTH_EPOCH}`)
+  .digest('base64url')
+  .slice(0, 16);
 const COOKIE_NAME = 'lg_session';
 
 const BLANK_TOKEN = '__BLANK__';
@@ -78,6 +88,15 @@ const DEFAULT_GRAPH_CONFIG = {
 let db;
 function getDb() {
   if (!db) {
+    fs.mkdirSync(path.dirname(path.resolve(DB_PATH)), { recursive: true });
+    if (IS_VERCEL && DB_PATH.startsWith('/tmp/') && !fs.existsSync(DB_PATH) && fs.existsSync(BUNDLED_DB_PATH)) {
+      try {
+        fs.copyFileSync(BUNDLED_DB_PATH, DB_PATH);
+        fs.chmodSync(DB_PATH, 0o600);
+      } catch {
+        // ignore copy race if another worker created /tmp/reports.db concurrently
+      }
+    }
     db = new DatabaseSync(DB_PATH);
     db.exec(`
       PRAGMA foreign_keys = ON;
@@ -322,6 +341,7 @@ const TRUSTED_HOST_SUFFIXES = [
   '.usercontent.goog',
   '.web.app',
   '.firebaseapp.com',
+  '.vercel.app',
 ];
 const HOST_HEADER_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 
@@ -349,6 +369,17 @@ function isTrustedHost(hostValue) {
       if (parsed.hostname) allowed.add(parsed.hostname.toLowerCase());
     } catch {
       // ignore malformed APP_URL
+    }
+  }
+  for (const key of ['VERCEL_URL', 'VERCEL_BRANCH_URL', 'VERCEL_PROJECT_PRODUCTION_URL']) {
+    const raw = String(process.env[key] || '').trim();
+    if (raw) {
+      try {
+        const parsed = new URL(raw.includes('://') ? raw : `https://${raw}`);
+        if (parsed.hostname) allowed.add(parsed.hostname.toLowerCase());
+      } catch {
+        // ignore malformed Vercel URL
+      }
     }
   }
   for (const extra of String(process.env.ALLOWED_HOSTS || '').split(',')) {
@@ -390,10 +421,11 @@ function isSameOrigin(req) {
   if (site && site !== 'same-origin' && site !== 'none') return false;
   const origin = req.headers.origin || req.headers.referer;
   if (!origin) return false;
-  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  const expectedProto = String(req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
   try {
     const parsed = new URL(origin);
-    return parsed.host === expectedHost;
+    return parsed.host.toLowerCase() === expectedHost && parsed.protocol === `${expectedProto}:`;
   } catch {
     return false;
   }
@@ -2092,31 +2124,188 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
   res.type('application/pdf').send(outBuf);
 });
 
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const UPLOAD_TMP_ROOT = path.join(os.tmpdir(), 'lg_uploads');
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_CHUNKS = 200;
+
+function resolveUploadDir(uploadId) {
+  if (typeof uploadId !== 'string' || !UPLOAD_ID_RE.test(uploadId)) {
+    throw new Error('Invalid upload session identifier.');
+  }
+  fs.mkdirSync(UPLOAD_TMP_ROOT, { recursive: true });
+  const realRoot = fs.realpathSync(UPLOAD_TMP_ROOT);
+  const target = path.resolve(realRoot, uploadId);
+  if (!target.startsWith(realRoot + path.sep)) {
+    throw new Error('Invalid upload directory path.');
+  }
+  return target;
+}
+
+function validateUploadExt(filename) {
+  const safeName = path.basename(String(filename || '').trim());
+  const lower = safeName.toLowerCase();
+  if (lower.endsWith('.xls')) {
+    throw new Error('Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.');
+  }
+  if (!lower.endsWith('.xlsx') && !lower.endsWith('.xlsm') && !lower.endsWith('.csv')) {
+    throw new Error('Unsupported format. Please upload .xlsx, .xlsm, or .csv.');
+  }
+  return safeName;
+}
+
+function cleanupStaleUploadDirs() {
+  try {
+    if (!fs.existsSync(UPLOAD_TMP_ROOT)) return;
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const entry of fs.readdirSync(UPLOAD_TMP_ROOT)) {
+      const p = path.join(UPLOAD_TMP_ROOT, entry);
+      try {
+        const st = fs.statSync(p);
+        if (st.isDirectory() && st.mtimeMs < cutoff) {
+          fs.rmSync(p, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore cleanup race
+      }
+    }
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+function savePendingBatch(parsed) {
+  const uploadedAt = new Date().toISOString();
+  const blob = serializeRows(parsed.rows);
+  const d = getDb();
+  d.prepare('DELETE FROM report_batches WHERE is_confirmed = 0').run();
+  const info = d
+    .prepare('INSERT INTO report_batches (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)')
+    .run(parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob);
+  return {
+    id: Number(info.lastInsertRowid),
+    uploadedAt,
+    fileName: parsed.fileName,
+    sheetName: parsed.sheetName,
+    rowCount: parsed.rowCount,
+    columnCount: parsed.columnCount,
+    isConfirmed: false,
+    columns: parsed.columns,
+  };
+}
+
 app.post('/api/upload', async (req, res) => {
   try {
     const files = await parseMultipart(req);
     const f = files[0];
     if (!f || !f.filename) return res.status(400).json({ error: 'No file part provided' });
-    const parsed = parseWorkbookBuffer(f.buffer, f.filename);
-    const uploadedAt = new Date().toISOString();
-    const blob = serializeRows(parsed.rows);
-    const d = getDb();
-    d.prepare('DELETE FROM report_batches WHERE is_confirmed = 0').run();
-    const info = d
-      .prepare('INSERT INTO report_batches (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)')
-      .run(parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob);
-    res.status(201).json({
-      id: Number(info.lastInsertRowid),
-      uploadedAt,
-      fileName: parsed.fileName,
-      sheetName: parsed.sheetName,
-      rowCount: parsed.rowCount,
-      columnCount: parsed.columnCount,
-      isConfirmed: false,
-      columns: parsed.columns,
-    });
+    let buf = f.buffer;
+    if (String(req.headers['x-compressed'] || '').trim().toLowerCase() === 'gzip') {
+      buf = zlib.gunzipSync(buf, { maxOutputLength: MAX_UPLOAD_BYTES });
+    }
+    const parsed = parseWorkbookBuffer(buf, f.filename);
+    res.status(201).json(savePendingBatch(parsed));
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/upload/chunk', express.raw({ type: 'application/octet-stream', limit: '4mb' }), (req, res) => {
+  cleanupStaleUploadDirs();
+  const uploadId = String(req.headers['x-upload-id'] || '').trim();
+  const rawName = decodeURIComponent(String(req.headers['x-file-name'] || '').trim());
+  const chunkIndex = Number.parseInt(String(req.headers['x-chunk-index'] || '-1'), 10);
+  const totalChunks = Number.parseInt(String(req.headers['x-total-chunks'] || '0'), 10);
+
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_TOTAL_CHUNKS || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    return res.status(400).json({ error: 'Chunk index out of allowed range.' });
+  }
+
+  let uploadDir;
+  try {
+    validateUploadExt(rawName);
+    uploadDir = resolveUploadDir(uploadId);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (!chunkBuf.length || chunkBuf.length > MAX_CHUNK_BYTES) {
+    return res.status(400).json({ error: 'Chunk payload is empty or exceeds per-chunk limit.' });
+  }
+
+  fs.mkdirSync(uploadDir, { recursive: true });
+  const partName = `part_${String(chunkIndex).padStart(5, '0')}`;
+  fs.writeFileSync(path.join(uploadDir, partName), chunkBuf);
+
+  let totalSize = 0;
+  for (const fn of fs.readdirSync(uploadDir)) {
+    if (fn.startsWith('part_')) {
+      try {
+        totalSize += fs.statSync(path.join(uploadDir, fn)).size;
+      } catch {
+        // ignore stat race
+      }
+    }
+  }
+  if (totalSize > MAX_UPLOAD_BYTES) {
+    fs.rmSync(uploadDir, { recursive: true, force: true });
+    return res.status(413).json({ error: 'Combined upload exceeds 100 MB limit.' });
+  }
+
+  res.json({ ok: true, chunkIndex, receivedBytes: chunkBuf.length });
+});
+
+app.post('/api/upload/complete', (req, res) => {
+  const body = req.body || {};
+  const uploadId = String(body.uploadId || '').trim();
+  const rawName = String(body.fileName || '').trim();
+  const totalChunks = Number.parseInt(String(body.totalChunks ?? 0), 10);
+
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_TOTAL_CHUNKS) {
+    return res.status(400).json({ error: 'Invalid totalChunks range.' });
+  }
+
+  let safeName;
+  let uploadDir;
+  try {
+    safeName = validateUploadExt(rawName);
+    uploadDir = resolveUploadDir(uploadId);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  const missingChunks = [];
+  for (let i = 0; i < totalChunks; i += 1) {
+    const partPath = path.join(uploadDir, `part_${String(i).padStart(5, '0')}`);
+    if (!fs.existsSync(partPath)) missingChunks.push(i);
+  }
+  if (missingChunks.length) {
+    return res.status(409).json({
+      error: 'Upload chunk missing on worker; retrying missing chunks.',
+      missingChunks,
+    });
+  }
+
+  try {
+    const parts = [];
+    let totalSize = 0;
+    for (let i = 0; i < totalChunks; i += 1) {
+      const partPath = path.join(uploadDir, `part_${String(i).padStart(5, '0')}`);
+      const partBuf = fs.readFileSync(partPath);
+      totalSize += partBuf.length;
+      if (totalSize > MAX_UPLOAD_BYTES) {
+        return res.status(413).json({ error: 'Combined upload exceeds 100 MB limit.' });
+      }
+      parts.push(partBuf);
+    }
+    const parsed = parseWorkbookBuffer(Buffer.concat(parts), safeName);
+    return res.status(201).json(savePendingBatch(parsed));
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  } finally {
+    fs.rmSync(uploadDir, { recursive: true, force: true });
   }
 });
 

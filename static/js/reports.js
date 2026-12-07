@@ -1347,6 +1347,168 @@
     if (msgEl && msg) msgEl.textContent = msg;
   }
 
+  function makeUploadId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID().replace(/-/g, '');
+    }
+    return `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  async function tryGzipCsvBlob(file) {
+    if (typeof window.CompressionStream !== 'function' || !/\.csv$/i.test(file.name)) return null;
+    try {
+      const compressedStream = file.stream().pipeThrough(new window.CompressionStream('gzip'));
+      const buf = await new Response(compressedStream).arrayBuffer();
+      return new Blob([buf], { type: 'application/gzip' });
+    } catch {
+      return null;
+    }
+  }
+
+  function sendDirectUpload(blobOrFile, filename, isGzip) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload', true);
+      xhr.withCredentials = true;
+      if (isGzip) xhr.setRequestHeader('X-Compressed', 'gzip');
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const p = 10 + (ev.loaded / ev.total) * 65;
+          setUploadProgress(p, p >= 74 ? 'Parsing Raw Data sheet & classifying columns A–AN...' : `Uploading ${filename}...`);
+        }
+      };
+
+      xhr.upload.onload = () => {
+        setUploadProgress(82, 'Parsing Excel rows, pivots & analytics...');
+      };
+
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          window.location.href = '/login';
+          reject(new Error('Please sign in first.'));
+          return;
+        }
+        let body = {};
+        try {
+          body = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          body = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          setUploadProgress(100, 'Conversion complete!');
+          resolve(body);
+        } else {
+          const err = new Error(
+            body.error ||
+              (xhr.status === 413
+                ? 'Upload failed (HTTP 413): Payload exceeds gateway limit.'
+                : `Upload failed (HTTP ${xhr.status}). Check file format (.xlsx, .xlsm, .csv).`),
+          );
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network error while uploading Excel file. Make sure the server is running.'));
+      const fd = new FormData();
+      fd.append('file', blobOrFile, filename);
+      xhr.send(fd);
+    });
+  }
+
+  async function sendOneChunk(uploadId, file, chunkIndex, totalChunks, chunkSize) {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const slice = file.slice(start, end);
+    const res = await fetch('/api/upload/chunk', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Id': uploadId,
+        'X-Chunk-Index': String(chunkIndex),
+        'X-Total-Chunks': String(totalChunks),
+        'X-File-Name': encodeURIComponent(file.name),
+      },
+      body: slice,
+    });
+    if (res.status === 401) {
+      window.location.href = '/login';
+      throw new Error('Please sign in first.');
+    }
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const err = new Error(body.error || `Chunk upload failed (HTTP ${res.status}).`);
+      err.status = res.status;
+      throw err;
+    }
+  }
+
+  async function uploadWorkbookInChunks(file, initialChunkBytes = 2 * 1024 * 1024) {
+    let chunkSize = initialChunkBytes;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const uploadId = makeUploadId();
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      let hit413 = false;
+
+      for (let i = 0; i < totalChunks; i++) {
+        setUploadProgress(
+          10 + ((i + 0.2) / totalChunks) * 68,
+          `Uploading ${file.name} (part ${i + 1} of ${totalChunks})...`,
+        );
+        try {
+          await sendOneChunk(uploadId, file, i, totalChunks, chunkSize);
+        } catch (err) {
+          if (err?.status === 413 && chunkSize > 750 * 1024) {
+            chunkSize = 750 * 1024;
+            hit413 = true;
+            break;
+          }
+          throw err;
+        }
+        setUploadProgress(
+          10 + ((i + 1) / totalChunks) * 68,
+          i + 1 === totalChunks ? 'Finalizing workbook assembly...' : `Uploading ${file.name} (${i + 1}/${totalChunks})...`,
+        );
+      }
+
+      if (hit413) continue;
+
+      for (let workerRetry = 0; workerRetry < 2; workerRetry++) {
+        setUploadProgress(84, 'Parsing Excel rows, pivots & analytics...');
+        const completeRes = await fetch('/api/upload/complete', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            fileName: file.name,
+            totalChunks,
+          }),
+        });
+        if (completeRes.status === 401) {
+          window.location.href = '/login';
+          throw new Error('Please sign in first.');
+        }
+        const body = await completeRes.json().catch(() => ({}));
+        if (completeRes.status === 409 && Array.isArray(body.missingChunks) && body.missingChunks.length) {
+          for (const missingIdx of body.missingChunks) {
+            await sendOneChunk(uploadId, file, missingIdx, totalChunks, chunkSize);
+          }
+          continue;
+        }
+        if (!completeRes.ok) {
+          throw new Error(body.error || `Upload assembly failed (HTTP ${completeRes.status}).`);
+        }
+        setUploadProgress(100, 'Conversion complete!');
+        return body;
+      }
+      throw new Error('Upload workers rotated before assembly finished. Please try uploading again.');
+    }
+    throw new Error('Upload failed (HTTP 413): Payload exceeds hosting gateway limit.');
+  }
+
   async function handleFileUpload(file) {
     if (!file) return;
     const fb = $('upload-feedback');
@@ -1354,51 +1516,63 @@
       fb.hidden = true;
       fb.textContent = '';
     }
+
+    const lower = (file.name || '').toLowerCase();
+    if (lower.endsWith('.xls')) {
+      if (fb) {
+        fb.textContent = 'Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.';
+        fb.hidden = false;
+      }
+      return;
+    }
+    if (!lower.endsWith('.xlsx') && !lower.endsWith('.xlsm') && !lower.endsWith('.csv')) {
+      if (fb) {
+        fb.textContent = 'Unsupported format. Please upload .xlsx, .xlsm, or .csv.';
+        fb.hidden = false;
+      }
+      return;
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      if (fb) {
+        fb.textContent = 'File exceeds the 100 MB maximum upload limit.';
+        fb.hidden = false;
+      }
+      return;
+    }
+
     if (els.overlay) els.overlay.hidden = false;
     setUploadProgress(10, `Uploading ${file.name}...`);
 
     try {
-      const data = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/upload', true);
-        xhr.withCredentials = true;
+      const DIRECT_LIMIT_BYTES = 2.8 * 1024 * 1024;
+      let data = null;
 
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable && ev.total > 0) {
-            const p = 10 + (ev.loaded / ev.total) * 65;
-            setUploadProgress(p, p >= 74 ? 'Parsing Raw Data sheet & classifying columns A–AN...' : `Uploading ${file.name}...`);
-          }
-        };
-
-        xhr.upload.onload = () => {
-          setUploadProgress(82, 'Parsing Excel rows, pivots & analytics...');
-        };
-
-        xhr.onload = () => {
-          if (xhr.status === 401) {
-            window.location.href = '/login';
-            reject(new Error('Please sign in first.'));
-            return;
-          }
-          let body = {};
-          try {
-            body = JSON.parse(xhr.responseText || '{}');
-          } catch (e) {
-            body = {};
-          }
-          if (xhr.status >= 200 && xhr.status < 300) {
-            setUploadProgress(100, 'Conversion complete!');
-            resolve(body);
+      if (file.size <= DIRECT_LIMIT_BYTES) {
+        try {
+          data = await sendDirectUpload(file, file.name, false);
+        } catch (err) {
+          if (err?.status === 413) {
+            data = await uploadWorkbookInChunks(file, 1024 * 1024);
           } else {
-            reject(new Error(body.error || `Upload failed (HTTP ${xhr.status}). Check file format (.xlsx, .xlsm, .csv).`));
+            throw err;
           }
-        };
-
-        xhr.onerror = () => reject(new Error('Network error while uploading Excel file. Make sure the Flask server is running.'));
-        const fd = new FormData();
-        fd.append('file', file);
-        xhr.send(fd);
-      });
+        }
+      } else {
+        const gzBlob = await tryGzipCsvBlob(file);
+        if (gzBlob && gzBlob.size <= DIRECT_LIMIT_BYTES) {
+          try {
+            data = await sendDirectUpload(gzBlob, file.name, true);
+          } catch (err) {
+            if (err?.status === 413) {
+              data = await uploadWorkbookInChunks(file, 1024 * 1024);
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          data = await uploadWorkbookInChunks(file, 2 * 1024 * 1024);
+        }
+      }
 
       const batchesRes = await api(`/api/batches?include_id=${data.id}`);
       batchesCache = await batchesRes.json();
