@@ -713,7 +713,7 @@
       function scanCinemaTargets(root) {
         if (!root) return;
         const candidates = root.querySelectorAll(
-          '.content > div:not(.upload-overlay):not(.feedback):not(.workspace-stack):not(#history-graphs-section), .content > section, .content > form, .workspace-stack > .card, .workspace-stack > .pending-review-banner, #history-graphs-section > .history-summary-banner, .kpi-grid > .card, .stat-cards-grid > .card, .charts-grid > .card, .profile-grid > .card, .manual-grid > .card, .workflow-strip > .workflow-step',
+          '.content > div:not(.upload-overlay):not(.feedback):not(.workspace-stack):not(#history-graphs-section), .content > section, .content > form, .workspace-stack > .card, .workspace-results-region > .card, .workspace-stack > .pending-review-banner, #history-graphs-section > .history-summary-banner, .kpi-grid > .card, .stat-cards-grid > .card, .charts-grid > .card, .profile-grid > .card, .manual-grid > .card, .workflow-strip > .workflow-step',
         );
         const vh = window.innerHeight || 900;
         candidates.forEach((el) => {

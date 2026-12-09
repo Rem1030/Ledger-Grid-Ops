@@ -266,216 +266,230 @@
             </div>
           </div>
 
-          <!-- Summary cards (display only) -->
-          <div class="stat-cards-grid">
-            <div class="card kpi-card kpi-static">
-              <div class="kpi-label"><span>Rows in View</span></div>
-              <div class="kpi-value tabular" id="stat-total-val">0</div>
-              <div class="kpi-meta tabular" id="stat-total-meta">of 0 total rows</div>
-              <div class="stat-bar"><div id="stat-total-bar" class="stat-bar-fill" style="width:100%;"></div></div>
-            </div>
-            <div class="card kpi-card kpi-static">
-              <div class="kpi-label"><span id="stat-closed-pct">Closure Rate (0%)</span></div>
-              <div class="kpi-value tabular" id="stat-closed-val">0</div>
-              <div class="kpi-meta tabular" id="stat-open-meta">0 open</div>
-              <div class="stat-bar"><div id="stat-closed-bar" class="stat-bar-fill" style="width:0%;"></div></div>
-            </div>
-            <div class="card kpi-card kpi-static">
-              <div class="kpi-label"><span id="stat-sla-pct">SLA Compliance (0%)</span></div>
-              <div class="kpi-value tabular status-ontime" id="stat-ontime-val">0</div>
-              <div class="kpi-meta tabular status-overdue" id="stat-overdue-meta">0 overdue</div>
-              <div class="stat-bar" style="background: rgba(225, 29, 72, 0.2);"><div id="stat-sla-bar" class="stat-bar-fill" style="width:0%; background: var(--emerald);"></div></div>
-            </div>
-            <div class="card kpi-card kpi-static">
-              <div class="kpi-label"><span>Avg Elapsed &amp; Request Age</span></div>
-              <div class="kpi-value tabular" id="stat-elapsed-val">0d</div>
-              <div class="kpi-meta tabular" id="stat-age-meta">Avg request age: 0d</div>
-            </div>
-          </div>
-
-          <!-- Data grid -->
-          <div class="card table-card">
-            <div class="card-header">
-              <div>
-                <h2 id="grid-title">Data Grid</h2>
-                <span id="grid-status" class="muted-meta tabular">Click a column heading to sort. Click any row to inspect every column.</span>
-              </div>
-              <div class="pagination-controls no-print" id="pagination-controls">
-                <button type="button" id="prev-page" class="btn-sm">Prev</button>
-                <div id="page-numbers" class="page-numbers" aria-label="Pages"></div>
-                <button type="button" id="next-page" class="btn-sm">Next</button>
-              </div>
-            </div>
-            <div class="table-scroll grid-scroll">
-              <table id="segregated-table">
-                <thead id="reports-head"></thead>
-                <tbody id="reports-body"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Workspace Graph Customization Studio -->
-          <div class="card no-print" id="graph-studio-bar">
-            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;">
-              <div>
-                <h2 style="font-size:1rem;">Graph Style Studio &amp; Report Exports</h2>
-                <p class="muted-meta">Roboto is enabled by default for crisp readability. Customize font weights, line thickness, colors, or export spacious PDF &amp; Excel reports.</p>
-              </div>
-              <div style="display:flex; flex-wrap:wrap; gap:8px;">
-                <button type="button" id="btn-toggle-customizer" class="btn-secondary">Customize Fonts &amp; Colors</button>
-                <button type="button" id="btn-save-graph-style" class="btn-secondary">Save Style Defaults</button>
-                <button type="button" id="btn-save-graph-report" class="btn-secondary">Save Graph Report</button>
-                <button type="button" id="btn-export-graphs-pdf" class="btn-primary">Export Graphs PDF</button>
-              </div>
-            </div>
-
-            <div id="graph-customizer-panel" hidden style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border); display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:14px;">
-              <div class="form-field">
-                <label for="gc-font-family">Graph Font Family</label>
-                <select id="gc-font-family" class="form-input">
-                  <option value="Roboto" selected>Roboto</option>
-                  <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
-                  <option value="DM Sans">DM Sans</option>
-                  <option value="Manrope">Manrope</option>
-                  <option value="JetBrains Mono">JetBrains Mono</option>
-                  <option value="Oswald">Oswald</option>
-                  <option value="Playfair Display">Playfair Display</option>
-                  <option value="Lora">Lora</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label for="gc-font-size">Font Size (px)</label>
-                <input type="number" id="gc-font-size" min="11" max="18" value="13" class="form-input tabular" />
-              </div>
-              <div class="form-field">
-                <label for="gc-font-weight">Text &amp; Number Weight</label>
-                <select id="gc-font-weight" class="form-input">
-                  <option value="400">Regular (400)</option>
-                  <option value="500" selected>Medium (500)</option>
-                  <option value="700">Bold (700)</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label for="gc-line-width">Line Thickness (px)</label>
-                <input type="number" id="gc-line-width" min="1" max="6" value="3" class="form-input tabular" />
-              </div>
-              <div class="form-field">
-                <label for="gc-legend-pos">Legend Position</label>
-                <select id="gc-legend-pos" class="form-input">
-                  <option value="top">Top</option>
-                  <option value="bottom">Bottom</option>
-                  <option value="left">Left</option>
-                  <option value="right">Right</option>
-                </select>
-              </div>
-              <div class="form-field">
-                <label>Series Colors (Intake / Closed / On Time / Overdue)</label>
-                <div style="display:flex; gap:6px; align-items:center;">
-                  <input type="color" id="gc-color-intake" value="#4f46e5" title="Intake" />
-                  <input type="color" id="gc-color-closed" value="#06b6d4" title="Closed" />
-                  <input type="color" id="gc-color-ontime" value="#059669" title="On Time" />
-                  <input type="color" id="gc-color-overdue" value="#dc2626" title="Overdue" />
-                  <input type="color" id="gc-color-open" value="#d97706" title="Open" />
-                  <input type="color" id="gc-color-compliance" value="#7c3aed" title="SLA %" />
+          <div id="workspace-results-region" class="workspace-results-region">
+            <!-- Filtering Loading Screen Overlay -->
+            <div id="filter-loading-overlay" class="filter-loading-overlay no-print" hidden role="status" aria-live="polite" aria-busy="true">
+              <div class="filter-loading-card">
+                <div class="upload-spinner"></div>
+                <h3 id="filter-loading-title">Filtering Workspace…</h3>
+                <p id="filter-loading-detail" class="muted-meta">Updating KPI stat cards, data grid, and charts…</p>
+                <div class="filter-progress-track">
+                  <div class="filter-progress-bar"></div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <!-- 5 Spacious Workspace Charts (Roboto, Airy Spacing) -->
-          <div class="charts-grid workspace-charts-grid">
-            <div class="card chart-card">
-              <div class="chart-card-head">
+            <!-- Summary cards (display only) -->
+            <div class="stat-cards-grid">
+              <div class="card kpi-card kpi-static">
+                <div class="kpi-label"><span>Rows in View</span></div>
+                <div class="kpi-value tabular" id="stat-total-val">0</div>
+                <div class="kpi-meta tabular" id="stat-total-meta">of 0 total rows</div>
+                <div class="stat-bar"><div id="stat-total-bar" class="stat-bar-fill" style="width:100%;"></div></div>
+              </div>
+              <div class="card kpi-card kpi-static">
+                <div class="kpi-label"><span id="stat-closed-pct">Closure Rate (0%)</span></div>
+                <div class="kpi-value tabular" id="stat-closed-val">0</div>
+                <div class="kpi-meta tabular" id="stat-open-meta">0 open</div>
+                <div class="stat-bar"><div id="stat-closed-bar" class="stat-bar-fill" style="width:0%;"></div></div>
+              </div>
+              <div class="card kpi-card kpi-static">
+                <div class="kpi-label"><span id="stat-sla-pct">SLA Compliance (0%)</span></div>
+                <div class="kpi-value tabular status-ontime" id="stat-ontime-val">0</div>
+                <div class="kpi-meta tabular status-overdue" id="stat-overdue-meta">0 overdue</div>
+                <div class="stat-bar" style="background: rgba(225, 29, 72, 0.2);"><div id="stat-sla-bar" class="stat-bar-fill" style="width:0%; background: var(--emerald);"></div></div>
+              </div>
+              <div class="card kpi-card kpi-static">
+                <div class="kpi-label"><span>Avg Elapsed &amp; Request Age</span></div>
+                <div class="kpi-value tabular" id="stat-elapsed-val">0d</div>
+                <div class="kpi-meta tabular" id="stat-age-meta">Avg request age: 0d</div>
+              </div>
+            </div>
+
+            <!-- Data grid -->
+            <div class="card table-card">
+              <div class="card-header">
                 <div>
-                  <h3 id="title-monthly-line">Intake &amp; Closure — Line Graph</h3>
-                  <p id="chart1-scope-meta" class="muted-meta">Active Excel report exact dates</p>
+                  <h2 id="grid-title">Data Grid</h2>
+                  <span id="grid-status" class="muted-meta tabular">Click a column heading to sort. Click any row to inspect every column.</span>
                 </div>
-                <div class="chart-head-controls">
-                  <select id="type-monthly-line" class="no-print chart-type-select">
-                    <option value="line">Line</option>
-                    <option value="bar">Bar</option>
+                <div class="pagination-controls no-print" id="pagination-controls">
+                  <button type="button" id="prev-page" class="btn-sm">Prev</button>
+                  <div id="page-numbers" class="page-numbers" aria-label="Pages"></div>
+                  <button type="button" id="next-page" class="btn-sm">Next</button>
+                </div>
+              </div>
+              <div class="table-scroll grid-scroll">
+                <table id="segregated-table">
+                  <thead id="reports-head"></thead>
+                  <tbody id="reports-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Workspace Graph Customization Studio -->
+            <div class="card no-print" id="graph-studio-bar">
+              <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;">
+                <div>
+                  <h2 style="font-size:1rem;">Graph Style Studio &amp; Report Exports</h2>
+                  <p class="muted-meta">Roboto is enabled by default for crisp readability. Customize font weights, line thickness, colors, or export spacious PDF &amp; Excel reports.</p>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                  <button type="button" id="btn-toggle-customizer" class="btn-secondary">Customize Fonts &amp; Colors</button>
+                  <button type="button" id="btn-save-graph-style" class="btn-secondary">Save Style Defaults</button>
+                  <button type="button" id="btn-save-graph-report" class="btn-secondary">Save Graph Report</button>
+                  <button type="button" id="btn-export-graphs-pdf" class="btn-primary">Export Graphs PDF</button>
+                </div>
+              </div>
+
+              <div id="graph-customizer-panel" hidden style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border); display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:14px;">
+                <div class="form-field">
+                  <label for="gc-font-family">Graph Font Family</label>
+                  <select id="gc-font-family" class="form-input">
+                    <option value="Roboto" selected>Roboto</option>
+                    <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
+                    <option value="DM Sans">DM Sans</option>
+                    <option value="Manrope">Manrope</option>
+                    <option value="JetBrains Mono">JetBrains Mono</option>
+                    <option value="Oswald">Oswald</option>
+                    <option value="Playfair Display">Playfair Display</option>
+                    <option value="Lora">Lora</option>
                   </select>
-                  <div id="line-range-tabs" class="range-tabs no-print">
+                </div>
+                <div class="form-field">
+                  <label for="gc-font-size">Font Size (px)</label>
+                  <input type="number" id="gc-font-size" min="11" max="18" value="13" class="form-input tabular" />
+                </div>
+                <div class="form-field">
+                  <label for="gc-font-weight">Text &amp; Number Weight</label>
+                  <select id="gc-font-weight" class="form-input">
+                    <option value="400">Regular (400)</option>
+                    <option value="500" selected>Medium (500)</option>
+                    <option value="700">Bold (700)</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="gc-line-width">Line Thickness (px)</label>
+                  <input type="number" id="gc-line-width" min="1" max="6" value="3" class="form-input tabular" />
+                </div>
+                <div class="form-field">
+                  <label for="gc-legend-pos">Legend Position</label>
+                  <select id="gc-legend-pos" class="form-input">
+                    <option value="top">Top</option>
+                    <option value="bottom">Bottom</option>
+                    <option value="left">Left</option>
+                    <option value="right">Right</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label>Series Colors (Intake / Closed / On Time / Overdue)</label>
+                  <div style="display:flex; gap:6px; align-items:center;">
+                    <input type="color" id="gc-color-intake" value="#4f46e5" title="Intake" />
+                    <input type="color" id="gc-color-closed" value="#06b6d4" title="Closed" />
+                    <input type="color" id="gc-color-ontime" value="#059669" title="On Time" />
+                    <input type="color" id="gc-color-overdue" value="#dc2626" title="Overdue" />
+                    <input type="color" id="gc-color-open" value="#d97706" title="Open" />
+                    <input type="color" id="gc-color-compliance" value="#7c3aed" title="SLA %" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 5 Spacious Workspace Charts (Roboto, Airy Spacing) -->
+            <div class="charts-grid workspace-charts-grid">
+              <div class="card chart-card">
+                <div class="chart-card-head">
+                  <div>
+                    <h3 id="title-monthly-line">Intake &amp; Closure — Line Graph</h3>
+                    <p id="chart1-scope-meta" class="muted-meta">Active Excel report exact dates</p>
+                  </div>
+                  <div class="chart-head-controls">
+                    <select id="type-monthly-line" class="no-print chart-type-select">
+                      <option value="line">Line</option>
+                      <option value="bar">Bar</option>
+                    </select>
+                    <div id="line-range-tabs" class="range-tabs no-print">
+                      <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
+                      <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
+                      <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
+                      <button type="button" class="range-btn" data-range="all">All Dates</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-monthly-line"></canvas>
+                </div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="chart-card-head">
+                  <div>
+                    <h3 id="title-workctr-bar">Work Center SLA Split — Stacked Bar Graph</h3>
+                    <p id="chart2-scope-meta" class="muted-meta">On Time + Overdue + Open = Exact WorkCtr total</p>
+                  </div>
+                </div>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-workctr-bar"></canvas>
+                </div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="chart-card-head">
+                  <div>
+                    <h3 id="title-weekly-vol">Weekly &amp; Daily Operations Volume</h3>
+                    <p id="chart3-scope-meta" class="muted-meta">Intake, Closed, and Overdue breakdown</p>
+                  </div>
+                  <div class="chart-head-controls">
+                    <select id="type-weekly-vol" class="no-print chart-type-select">
+                      <option value="bar">Bar</option>
+                      <option value="line">Line</option>
+                    </select>
+                    <div id="weekly-range-tabs" class="range-tabs no-print">
+                      <button type="button" class="range-btn" data-range="lastWeek">Last Week</button>
+                      <button type="button" class="range-btn active" data-range="lastMonth">Last Month</button>
+                      <button type="button" class="range-btn" data-range="threeMonths">3 Months</button>
+                      <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
+                      <button type="button" class="range-btn" data-range="all">All Dates</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-weekly"></canvas>
+                </div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="chart-card-head">
+                  <div>
+                    <h3 id="title-sla-comp">SLA Compliance Rate %</h3>
+                    <p id="chart4-scope-meta" class="muted-meta">On Time vs. Overdue volume paired with SLA % trend</p>
+                  </div>
+                  <div id="sla-range-tabs" class="range-tabs no-print">
                     <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
                     <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
                     <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
                     <button type="button" class="range-btn" data-range="all">All Dates</button>
                   </div>
                 </div>
-              </div>
-              <div class="chart-canvas-wrap">
-                <canvas id="chart-monthly-line"></canvas>
-              </div>
-            </div>
-
-            <div class="card chart-card">
-              <div class="chart-card-head">
-                <div>
-                  <h3 id="title-workctr-bar">Work Center SLA Split — Stacked Bar Graph</h3>
-                  <p id="chart2-scope-meta" class="muted-meta">On Time + Overdue + Open = Exact WorkCtr total</p>
+                <div class="chart-canvas-wrap">
+                  <canvas id="chart-monthly-sla"></canvas>
                 </div>
               </div>
-              <div class="chart-canvas-wrap">
-                <canvas id="chart-workctr-bar"></canvas>
-              </div>
-            </div>
 
-            <div class="card chart-card">
-              <div class="chart-card-head">
-                <div>
-                  <h3 id="title-weekly-vol">Weekly &amp; Daily Operations Volume</h3>
-                  <p id="chart3-scope-meta" class="muted-meta">Intake, Closed, and Overdue breakdown</p>
-                </div>
-                <div class="chart-head-controls">
-                  <select id="type-weekly-vol" class="no-print chart-type-select">
-                    <option value="bar">Bar</option>
-                    <option value="line">Line</option>
-                  </select>
-                  <div id="weekly-range-tabs" class="range-tabs no-print">
-                    <button type="button" class="range-btn" data-range="lastWeek">Last Week</button>
-                    <button type="button" class="range-btn active" data-range="lastMonth">Last Month</button>
-                    <button type="button" class="range-btn" data-range="threeMonths">3 Months</button>
-                    <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
-                    <button type="button" class="range-btn" data-range="all">All Dates</button>
+              <div class="card chart-card chart-card-wide">
+                <div class="chart-card-head">
+                  <div>
+                    <h3 id="title-company-breakdown">Company / Work Center Brand Breakdown</h3>
+                    <p id="chart5-scope-meta" class="muted-meta">Automatically applies remembered AI company brand colors</p>
                   </div>
+                  <select id="type-company-breakdown" class="no-print chart-type-select">
+                    <option value="bar">Bar</option>
+                    <option value="doughnut">Doughnut</option>
+                  </select>
                 </div>
-              </div>
-              <div class="chart-canvas-wrap">
-                <canvas id="chart-weekly"></canvas>
-              </div>
-            </div>
-
-            <div class="card chart-card">
-              <div class="chart-card-head">
-                <div>
-                  <h3 id="title-sla-comp">SLA Compliance Rate %</h3>
-                  <p id="chart4-scope-meta" class="muted-meta">On Time vs. Overdue volume paired with SLA % trend</p>
+                <div class="chart-canvas-wrap chart-canvas-wrap-lg">
+                  <canvas id="chart-company-breakdown"></canvas>
                 </div>
-                <div id="sla-range-tabs" class="range-tabs no-print">
-                  <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
-                  <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
-                  <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
-                  <button type="button" class="range-btn" data-range="all">All Dates</button>
-                </div>
-              </div>
-              <div class="chart-canvas-wrap">
-                <canvas id="chart-monthly-sla"></canvas>
-              </div>
-            </div>
-
-            <div class="card chart-card chart-card-wide">
-              <div class="chart-card-head">
-                <div>
-                  <h3 id="title-company-breakdown">Company / Work Center Brand Breakdown</h3>
-                  <p id="chart5-scope-meta" class="muted-meta">Automatically applies remembered AI company brand colors</p>
-                </div>
-                <select id="type-company-breakdown" class="no-print chart-type-select">
-                  <option value="bar">Bar</option>
-                  <option value="doughnut">Doughnut</option>
-                </select>
-              </div>
-              <div class="chart-canvas-wrap chart-canvas-wrap-lg">
-                <canvas id="chart-company-breakdown"></canvas>
               </div>
             </div>
           </div>

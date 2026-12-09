@@ -101,6 +101,7 @@ function getDb() {
     db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS revoked_sessions (
         sid TEXT PRIMARY KEY,
         revoked_at REAL NOT NULL
@@ -1103,9 +1104,9 @@ function resolveKeys(columns) {
     area: findColKey(columns, [/^area$/, /region|site/]),
     elapsed: findColKey(columns, [/^elapsed\s*to\s*closure$/, /elapsed/, /lead\s*time/]),
     request_age: findColKey(columns, [/^request\s*age$/, /^prf\s*age$/]),
-    notif_date: findColKey(columns, [/^notif\.?\s*date$/, /^notification\s*date$/, /created\s*on|created\s*date|date\s*created/, /^(report|order|posting|request|start)\s*date$/, /created/, /^date$/]),
+    notif_date: findColKey(columns, [/^notif\.?\s*date$/, /^notification\s*date$/, /created\s*(on|date|at)|date\s*created/, /^(report|order|posting|request|start|trans(action)?|entry|log|opened)\s*date$/, /^created$/, /^date$/]),
     completn_date: findColKey(columns, [/^completn\.?\s*date$/, /completion\s*date|closed\s*date|finish.*date|end\s*date/]),
-    year: findColKey(columns, [/^year$/, /^year2$/]),
+    year: findColKey(columns, [/^year$/, /^year2$/, /^fiscal\s*year$/]),
     month: findColKey(columns, [/^month$/]),
     notification: findColKey(columns, [/^notification$/, /^id$/]),
     description: findColKey(columns, [/^description$/, /^description2$/]),
@@ -1168,11 +1169,18 @@ function parseFlexibleDate(v) {
     if (p1 > 12 && p2 <= 12) return makeValidUtcDate(yr, p2, p1);
     return makeValidUtcDate(yr, p1, p2);
   }
-  const mText = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3,9})[-\s,](\d{2,4})/);
+  const sDateOnly = s.replace(/([Tt ]\d{1,2}:\d{2}.*)$/, '').trim();
+  const mText = sDateOnly.match(/^(\d{1,2})[-\s]([A-Za-z]{3,9})[-\s,]+(\d{2,4})$/);
   if (mText) {
     const mo = MONTH_MAP[mText[2].toLowerCase()];
     const yr = mText[3].length === 2 ? 2000 + +mText[3] : +mText[3];
     if (mo) return makeValidUtcDate(yr, mo, +mText[1]);
+  }
+  const mMonthFirst = sDateOnly.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{2,4})$/);
+  if (mMonthFirst) {
+    const mo = MONTH_MAP[mMonthFirst[1].toLowerCase()];
+    const yr = mMonthFirst[3].length === 2 ? 2000 + +mMonthFirst[3] : +mMonthFirst[3];
+    if (mo) return makeValidUtcDate(yr, mo, +mMonthFirst[2]);
   }
   return null;
 }
@@ -1247,7 +1255,7 @@ function parseColFilters(raw, columns) {
   }
 }
 
-function extractRowYear(cells, keys) {
+function extractRowYear(cells, keys, columns = null) {
   if (keys.notif_date) {
     const dt = parseFlexibleDate(cells[keys.notif_date]);
     if (dt) return String(dt.getUTCFullYear());
@@ -1259,6 +1267,14 @@ function extractRowYear(cells, keys) {
   if (keys.year && cells[keys.year] !== undefined && cells[keys.year] !== null) {
     const rawY = String(cells[keys.year]).trim();
     if (/^(19|20)\d{2}(\.0+)?$/.test(rawY)) return rawY.slice(0, 4);
+  }
+  if (Array.isArray(columns)) {
+    for (const col of columns) {
+      if (col.isDate) {
+        const dt = parseFlexibleDate(cells[col.key]);
+        if (dt) return String(dt.getUTCFullYear());
+      }
+    }
   }
   return null;
 }
@@ -1332,7 +1348,7 @@ function applyFiltersAndSort(columns, rows, qObj = {}) {
           return false;
         }
       }
-      if (yearVal && yearVal.toUpperCase() !== 'ALL' && extractRowYear(c, keys) !== yearVal) return false;
+      if (yearVal && yearVal.toUpperCase() !== 'ALL' && extractRowYear(c, keys, columns) !== yearVal) return false;
       for (const [fk, allowed] of Object.entries(colFilters)) {
         const txt = cellText(c[fk]);
         if (!allowed.has(txt === '' ? BLANK_TOKEN : txt)) return false;
@@ -1571,18 +1587,21 @@ function extractRowDate(cells, keys) {
   return dt;
 }
 
-function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRows = null) {
+function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRows = null, allRowsForYears = null) {
   const keys = resolveKeys(columns);
+  const yf = String(yearFilter || 'ALL').trim();
+  const isAllYears = !yf || yf.toUpperCase() === 'ALL';
   const yearSet = new Set();
-  for (const r of allRows) {
-    const yr = extractRowYear(r.cells, keys);
+  const yearSource = allRowsForYears || allRows;
+  for (const r of yearSource) {
+    const yr = extractRowYear(r.cells, keys, columns);
     if (yr) yearSet.add(yr);
   }
   const availableYears = [...yearSet].sort((a, b) => b.localeCompare(a));
 
-  const rows = yearFilter === 'ALL'
+  const rows = isAllYears
     ? allRows
-    : allRows.filter((r) => extractRowYear(r.cells, keys) === yearFilter);
+    : allRows.filter((r) => extractRowYear(r.cells, keys, columns) === yf);
 
   let closedCount = 0;
   let overdueCount = 0;
@@ -1600,7 +1619,7 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
   const wcBars = new Map();
   const companyBars = new Map();
   const compKey = keys.company || keys.workcenter || keys.area;
-  const multiYear = availableYears.length > 1 && yearFilter === 'ALL';
+  const multiYear = availableYears.length > 1 && isAllYears;
   const nowUtc = Date.now();
 
   for (const r of rows) {
@@ -2054,7 +2073,8 @@ app.get('/api/batches/:id/analytics', (req, res) => {
   const columns = JSON.parse(rec.columns_json);
   const allRows = deserializeRows(rec);
   const [filtered] = applyFiltersAndSort(columns, allRows, { ...req.query, year: 'ALL' });
-  res.json(computeAnalytics(columns, filtered, String(req.query.year || 'ALL'), allRows.length));
+  const yf = String(req.query.year || 'ALL').trim() || 'ALL';
+  res.json(computeAnalytics(columns, filtered, yf, allRows.length, allRows));
 });
 
 app.get('/api/batches/:id/custom-pivot', (req, res) => {
@@ -2542,14 +2562,61 @@ function cleanupStaleUploadDirs() {
   }
 }
 
-function savePendingBatch(parsed) {
+function parseRestoreMeta(rawId, rawConfirmed) {
+  const cand = Number.parseInt(String(rawId ?? '').trim(), 10);
+  const restoreBatchId = Number.isInteger(cand) && cand >= 1 && cand <= 1_000_000_000 ? cand : null;
+  const restoreConfirmed = ['1', 'true', 'yes'].includes(String(rawConfirmed ?? '').trim().toLowerCase());
+  return { restoreBatchId, restoreConfirmed };
+}
+
+function savePendingBatch(parsed, restoreBatchId = null, restoreConfirmed = false) {
   const uploadedAt = new Date().toISOString();
   const blob = serializeRows(parsed.rows);
   const d = getDb();
+  const isConfInt = restoreConfirmed ? 1 : 0;
+  if (restoreBatchId !== null) {
+    const existing = d.prepare('SELECT id, file_name, sheet_name, row_count, is_confirmed, uploaded_at FROM report_batches WHERE id = ?').get(restoreBatchId);
+    if (existing) {
+      const sameSig =
+        existing.file_name.trim().toLowerCase() === parsed.fileName.trim().toLowerCase() &&
+        existing.sheet_name.trim().toLowerCase() === parsed.sheetName.trim().toLowerCase() &&
+        Number(existing.row_count) === Number(parsed.rowCount);
+      if (sameSig) {
+        if (restoreConfirmed && !existing.is_confirmed) {
+          d.prepare('UPDATE report_batches SET is_confirmed = 1 WHERE id = ?').run(restoreBatchId);
+        }
+        return {
+          id: restoreBatchId,
+          uploadedAt: existing.uploaded_at,
+          fileName: parsed.fileName,
+          sheetName: parsed.sheetName,
+          rowCount: parsed.rowCount,
+          columnCount: parsed.columnCount,
+          isConfirmed: Boolean(existing.is_confirmed || restoreConfirmed),
+          columns: parsed.columns,
+        };
+      }
+    } else {
+      d.prepare('DELETE FROM report_batches WHERE is_confirmed = 0 AND id != ?').run(restoreBatchId);
+      d.prepare(
+        'INSERT INTO report_batches (id, file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(restoreBatchId, parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob, isConfInt);
+      return {
+        id: restoreBatchId,
+        uploadedAt,
+        fileName: parsed.fileName,
+        sheetName: parsed.sheetName,
+        rowCount: parsed.rowCount,
+        columnCount: parsed.columnCount,
+        isConfirmed: Boolean(isConfInt),
+        columns: parsed.columns,
+      };
+    }
+  }
   d.prepare('DELETE FROM report_batches WHERE is_confirmed = 0').run();
   const info = d
-    .prepare('INSERT INTO report_batches (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)')
-    .run(parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob);
+    .prepare('INSERT INTO report_batches (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(parsed.fileName, parsed.sheetName, uploadedAt, parsed.rowCount, parsed.columnCount, JSON.stringify(parsed.columns), '[]', blob, isConfInt);
   return {
     id: Number(info.lastInsertRowid),
     uploadedAt,
@@ -2557,7 +2624,7 @@ function savePendingBatch(parsed) {
     sheetName: parsed.sheetName,
     rowCount: parsed.rowCount,
     columnCount: parsed.columnCount,
-    isConfirmed: false,
+    isConfirmed: Boolean(isConfInt),
     columns: parsed.columns,
   };
 }
@@ -2571,8 +2638,12 @@ app.post('/api/upload', async (req, res) => {
     if (String(req.headers['x-compressed'] || '').trim().toLowerCase() === 'gzip') {
       buf = zlib.gunzipSync(buf, { maxOutputLength: MAX_UPLOAD_BYTES });
     }
+    const { restoreBatchId, restoreConfirmed } = parseRestoreMeta(
+      req.headers['x-restore-batch-id'],
+      req.headers['x-restore-confirmed']
+    );
     const parsed = parseWorkbookBuffer(buf, f.filename);
-    res.status(201).json(savePendingBatch(parsed));
+    res.status(201).json(savePendingBatch(parsed, restoreBatchId, restoreConfirmed));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -2668,7 +2739,11 @@ app.post('/api/upload/complete', (req, res) => {
       parts.push(partBuf);
     }
     const parsed = parseWorkbookBuffer(Buffer.concat(parts), safeName);
-    return res.status(201).json(savePendingBatch(parsed));
+    const { restoreBatchId, restoreConfirmed } = parseRestoreMeta(
+      body.restoreBatchId ?? req.headers['x-restore-batch-id'],
+      body.restoreConfirmed ?? req.headers['x-restore-confirmed']
+    );
+    return res.status(201).json(savePendingBatch(parsed, restoreBatchId, restoreConfirmed));
   } catch (err) {
     return res.status(400).json({ error: err.message });
   } finally {

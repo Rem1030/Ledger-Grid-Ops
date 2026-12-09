@@ -365,6 +365,10 @@ def get_db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
@@ -1012,7 +1016,10 @@ def parse_uploaded_file(file_storage, filename_override=None, file_path=None, is
 def parse_flexible_date(val):
     if val is None or val == "":
         return None
-    if isinstance(val, (int, float)) and 20000 < val < 80000:
+    if isinstance(val, datetime):
+        d = val.date()
+        return d if 1990 <= d.year <= 2100 else None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and 20000 < val < 80000:
         dt = (datetime(1899, 12, 30) + timedelta(days=int(val))).date()
         return dt if 1990 <= dt.year <= 2100 else None
     s = str(val).strip()
@@ -1050,9 +1057,10 @@ def parse_flexible_date(val):
                 return datetime(yr, p2, p1).date() if (p1 > 12 and p2 <= 12) else datetime(yr, p1, p2).date()
         except ValueError:
             return None
-    for fmt in ("%d-%b-%Y", "%d %b %Y", "%d-%b-%y", "%d %b %y"):
+    s_date_only = re.sub(r"([Tt ]\d{1,2}:\d{2}.*)$", "", s).strip()
+    for fmt in ("%d-%b-%Y", "%d %b %Y", "%d-%b-%y", "%d %b %y", "%d-%B-%Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
         try:
-            dt = datetime.strptime(s[:11], fmt).date()
+            dt = datetime.strptime(s_date_only, fmt).date()
             return dt if 1990 <= dt.year <= 2100 else None
         except ValueError:
             continue
@@ -1095,9 +1103,9 @@ def resolve_keys(columns: list) -> dict:
         "area": find_col_key(columns, [r"^area$", r"region|site"]),
         "elapsed": find_col_key(columns, [r"^elapsed\s*to\s*closure$", r"elapsed", r"lead\s*time"]),
         "request_age": find_col_key(columns, [r"^request\s*age$", r"^prf\s*age$"]),
-        "notif_date": find_col_key(columns, [r"^notif\.?\s*date$", r"^notification\s*date$", r"created\s*on|created\s*date|date\s*created", r"^(report|order|posting|request|start)\s*date$", r"created", r"^date$"]),
+        "notif_date": find_col_key(columns, [r"^notif\.?\s*date$", r"^notification\s*date$", r"created\s*(on|date|at)|date\s*created", r"^(report|order|posting|request|start|trans(action)?|entry|log|opened)\s*date$", r"^created$", r"^date$"]),
         "completn_date": find_col_key(columns, [r"^completn\.?\s*date$", r"completion\s*date|closed\s*date|finish.*date|end\s*date"]),
-        "year": find_col_key(columns, [r"^year$", r"^year2$"]),
+        "year": find_col_key(columns, [r"^year$", r"^year2$", r"^fiscal\s*year$"]),
         "month": find_col_key(columns, [r"^month$"]),
         "notification": find_col_key(columns, [r"^notification$", r"^id$"]),
         "description": find_col_key(columns, [r"^description$", r"^description2$"]),
@@ -1316,7 +1324,7 @@ def build_pivot(
     }
 
 
-def extract_row_year(cells: dict, keys: dict):
+def extract_row_year(cells: dict, keys: dict, columns: list | None = None):
     if keys.get("notif_date"):
         dt = parse_flexible_date(cells.get(keys["notif_date"]))
         if dt:
@@ -1329,23 +1337,38 @@ def extract_row_year(cells: dict, keys: dict):
         raw_y = str(cells.get(keys["year"])).strip()
         if re.match(r"^(19|20)\d{2}(\.0+)?$", raw_y):
             return raw_y[:4]
+    if columns:
+        for col in columns:
+            if col.get("isDate"):
+                dt = parse_flexible_date(cells.get(col["key"]))
+                if dt:
+                    return str(dt.year)
     return None
 
 
-def compute_analytics_from_data(columns: list, all_rows: list, year_filter: str = "ALL") -> dict:
+def compute_analytics_from_data(
+    columns: list,
+    all_rows: list,
+    year_filter: str = "ALL",
+    total_workbook_rows: int | None = None,
+    all_rows_for_years: list | None = None,
+) -> dict:
     keys = resolve_keys(columns)
+    yf = str(year_filter or "ALL").strip()
+    is_all_years = not yf or yf.upper() == "ALL"
 
     years = set()
-    for r in all_rows:
-        yr = extract_row_year(r["cells"], keys)
+    year_source = all_rows_for_years if all_rows_for_years is not None else all_rows
+    for r in year_source:
+        yr = extract_row_year(r["cells"], keys, columns)
         if yr:
             years.add(yr)
     available_years = sorted(years, reverse=True)
 
-    if year_filter == "ALL":
+    if is_all_years:
         rows = all_rows
     else:
-        rows = [r for r in all_rows if extract_row_year(r["cells"], keys) == year_filter]
+        rows = [r for r in all_rows if extract_row_year(r["cells"], keys, columns) == yf]
 
     closed_cnt = 0
     overdue_cnt = 0
@@ -1436,7 +1459,7 @@ def compute_analytics_from_data(columns: list, all_rows: list, year_filter: str 
                 dt = datetime(int(yv), int(mv), 1).date()
 
         if dt:
-            multi_yr = len(available_years) > 1 and year_filter == "ALL"
+            multi_yr = len(available_years) > 1 and is_all_years
             d_key = dt.strftime("%Y-%m-%d")
             d_label = dt.strftime("%b %d, '%y") if multi_yr else dt.strftime("%b %d")
             if d_key not in daily:
@@ -1542,7 +1565,7 @@ def compute_analytics_from_data(columns: list, all_rows: list, year_filter: str 
     )
 
     return {
-        "totalRows": len(all_rows),
+        "totalRows": total_workbook_rows if total_workbook_rows is not None else len(all_rows),
         "filteredRows": len(rows),
         "closedCount": closed_cnt,
         "openCount": open_cnt,
@@ -1720,7 +1743,7 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
                         continue
                 elif keys["status2"] and str(cells.get(keys["status2"]) or "").lower() != status2.lower():
                     continue
-            if year_val and year_val.upper() != "ALL" and extract_row_year(cells, keys) != year_val:
+            if year_val and year_val.upper() != "ALL" and extract_row_year(cells, keys, columns) != year_val:
                 continue
             if col_filters and not row_matches_col_filters(cells, col_filters):
                 continue
@@ -3174,13 +3197,21 @@ def api_batch_analytics(batch_id: int):
     if not rec:
         return jsonify({"error": "Batch not found"}), 404
 
-    year_filter = (request.args.get("year") or "ALL").strip()
+    year_filter = (request.args.get("year") or "ALL").strip() or "ALL"
     columns = json.loads(rec["columns_json"])
     all_rows = deserialize_rows(rec)
     non_year_args = request.args.to_dict()
     non_year_args["year"] = "ALL"
     filtered_rows, _ = apply_filters_and_sort(columns, all_rows, non_year_args)
-    return jsonify(compute_analytics_from_data(columns, filtered_rows, year_filter=year_filter))
+    return jsonify(
+        compute_analytics_from_data(
+            columns,
+            filtered_rows,
+            year_filter=year_filter,
+            total_workbook_rows=len(all_rows),
+            all_rows_for_years=all_rows,
+        )
+    )
 
 
 @app.route("/api/batches/<int:batch_id>/custom-chart", methods=["GET"])
@@ -3765,16 +3796,92 @@ def _validate_upload_ext(filename: str) -> str:
     return safe_name
 
 
-def _save_pending_batch(parsed: dict) -> tuple[dict, int]:
+def _parse_restore_meta(raw_id, raw_confirmed) -> tuple[int | None, bool]:
+    rid = None
+    try:
+        cand = int(str(raw_id or "").strip())
+        if 1 <= cand <= 1_000_000_000:
+            rid = cand
+    except (TypeError, ValueError):
+        rid = None
+    conf = str(raw_confirmed or "").strip().lower() in ("1", "true", "yes")
+    return rid, conf
+
+
+def _save_pending_batch(parsed: dict, restore_batch_id: int | None = None, restore_confirmed: bool = False) -> tuple[dict, int]:
     uploaded_at = datetime.now(timezone.utc).isoformat()
     rows_json_placeholder, rows_blob = serialize_rows(parsed["rows"])
+    is_conf_int = 1 if restore_confirmed else 0
     with get_db() as conn:
+        if restore_batch_id is not None:
+            existing = conn.execute(
+                "SELECT id, file_name, sheet_name, row_count, is_confirmed, uploaded_at FROM report_batches WHERE id = ?",
+                (restore_batch_id,),
+            ).fetchone()
+            if existing:
+                same_sig = (
+                    existing["file_name"].strip().lower() == parsed["fileName"].strip().lower()
+                    and existing["sheet_name"].strip().lower() == parsed["sheetName"].strip().lower()
+                    and int(existing["row_count"]) == int(parsed["rowCount"])
+                )
+                if same_sig:
+                    if restore_confirmed and not existing["is_confirmed"]:
+                        conn.execute("UPDATE report_batches SET is_confirmed = 1 WHERE id = ?", (restore_batch_id,))
+                    final_conf = bool(existing["is_confirmed"] or restore_confirmed)
+                    return (
+                        {
+                            "id": restore_batch_id,
+                            "uploadedAt": existing["uploaded_at"],
+                            "fileName": parsed["fileName"],
+                            "sheetName": parsed["sheetName"],
+                            "rowCount": parsed["rowCount"],
+                            "columnCount": parsed["columnCount"],
+                            "isConfirmed": final_conf,
+                            "columns": parsed["columns"],
+                        },
+                        201,
+                    )
+            else:
+                conn.execute("DELETE FROM report_batches WHERE is_confirmed = 0 AND id != ?", (restore_batch_id,))
+                conn.execute(
+                    """
+                    INSERT INTO report_batches
+                    (id, file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        restore_batch_id,
+                        parsed["fileName"],
+                        parsed["sheetName"],
+                        uploaded_at,
+                        parsed["rowCount"],
+                        parsed["columnCount"],
+                        json.dumps(parsed["columns"]),
+                        rows_json_placeholder,
+                        rows_blob,
+                        is_conf_int,
+                    ),
+                )
+                return (
+                    {
+                        "id": restore_batch_id,
+                        "uploadedAt": uploaded_at,
+                        "fileName": parsed["fileName"],
+                        "sheetName": parsed["sheetName"],
+                        "rowCount": parsed["rowCount"],
+                        "columnCount": parsed["columnCount"],
+                        "isConfirmed": bool(is_conf_int),
+                        "columns": parsed["columns"],
+                    },
+                    201,
+                )
+
         conn.execute("DELETE FROM report_batches WHERE is_confirmed = 0")
         cur = conn.execute(
             """
             INSERT INTO report_batches
             (file_name, sheet_name, uploaded_at, row_count, column_count, columns_json, rows_json, rows_blob, is_confirmed)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 parsed["fileName"],
@@ -3785,6 +3892,7 @@ def _save_pending_batch(parsed: dict) -> tuple[dict, int]:
                 json.dumps(parsed["columns"]),
                 rows_json_placeholder,
                 rows_blob,
+                is_conf_int,
             ),
         )
         batch_id = cur.lastrowid
@@ -3797,7 +3905,7 @@ def _save_pending_batch(parsed: dict) -> tuple[dict, int]:
             "sheetName": parsed["sheetName"],
             "rowCount": parsed["rowCount"],
             "columnCount": parsed["columnCount"],
-            "isConfirmed": False,
+            "isConfirmed": bool(is_conf_int),
             "columns": parsed["columns"],
         },
         201,
@@ -3813,6 +3921,10 @@ def api_upload():
     if not f.filename:
         return jsonify({"error": "Empty filename"}), 400
     is_gzip = (request.headers.get("X-Compressed", "").strip().lower() == "gzip")
+    restore_id, restore_conf = _parse_restore_meta(
+        request.headers.get("X-Restore-Batch-Id"),
+        request.headers.get("X-Restore-Confirmed"),
+    )
     try:
         parsed = parse_uploaded_file(f, is_gzip=is_gzip)
     except ValueError as exc:
@@ -3820,7 +3932,7 @@ def api_upload():
     except Exception as exc:
         return jsonify({"error": f"Unable to parse workbook: {exc}"}), 400
 
-    payload, status = _save_pending_batch(parsed)
+    payload, status = _save_pending_batch(parsed, restore_batch_id=restore_id, restore_confirmed=restore_conf)
     return jsonify(payload), status
 
 
@@ -3928,7 +4040,11 @@ def api_upload_complete():
     finally:
         shutil.rmtree(upload_dir, ignore_errors=True)
 
-    payload, status = _save_pending_batch(parsed)
+    restore_id, restore_conf = _parse_restore_meta(
+        body.get("restoreBatchId") or request.headers.get("X-Restore-Batch-Id"),
+        body.get("restoreConfirmed") or request.headers.get("X-Restore-Confirmed"),
+    )
+    payload, status = _save_pending_batch(parsed, restore_batch_id=restore_id, restore_confirmed=restore_conf)
     return jsonify(payload), status
 
 

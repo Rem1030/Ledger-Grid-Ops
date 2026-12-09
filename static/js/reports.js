@@ -159,8 +159,176 @@
   let filterSaveTimer = null;
   let saveStateSeq = 0;
 
+  function batchSigOf(batch) {
+    if (!batch) return '';
+    return `${String(batch.fileName || '').trim().toLowerCase()}|${String(batch.sheetName || '').trim().toLowerCase()}|${Number(batch.rowCount || 0)}`;
+  }
+
+  function showWorkspaceFeedback(msg, isSuccess = false) {
+    const fb = $('upload-feedback');
+    if (!fb) return;
+    if (!msg) {
+      fb.hidden = true;
+      fb.textContent = '';
+      fb.classList.remove('status-ontime');
+      return;
+    }
+    fb.textContent = msg;
+    fb.classList.toggle('status-ontime', Boolean(isSuccess));
+    fb.hidden = false;
+  }
+
+  // ---------- IndexedDB + in-memory raw file cache for serverless worker recovery ----------
+  const IDB_NAME = 'ledgergrid_batch_cache';
+  const IDB_STORE = 'files';
+  const memoryFileCache = new Map();
+  const restorePromises = new Map();
+
+  function openBatchCacheDb() {
+    return new Promise((resolve) => {
+      if (typeof window === 'undefined' || !window.indexedDB) return resolve(null);
+      try {
+        const req = window.indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function cacheBatchFile(id, batchMeta, file) {
+    const numId = Number(id);
+    if (!numId || !file) return;
+    const memEntry = {
+      id: numId,
+      fileName: batchMeta.fileName || file.name,
+      sheetName: batchMeta.sheetName || '',
+      rowCount: Number(batchMeta.rowCount || 0),
+      isConfirmed: Boolean(batchMeta.isConfirmed),
+      file,
+    };
+    memoryFileCache.set(numId, memEntry);
+    const db = await openBatchCacheDb();
+    if (!db) return;
+    let arrayBuffer = null;
+    try {
+      arrayBuffer = await file.arrayBuffer();
+    } catch {
+      arrayBuffer = null;
+    }
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put({
+          id: numId,
+          fileName: memEntry.fileName,
+          sheetName: memEntry.sheetName,
+          rowCount: memEntry.rowCount,
+          isConfirmed: memEntry.isConfirmed,
+          mimeType: file.type || 'application/octet-stream',
+          arrayBuffer,
+          savedAt: Date.now(),
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async function getCachedBatchFile(id) {
+    const numId = Number(id);
+    if (!numId) return null;
+    const mem = memoryFileCache.get(numId);
+    if (mem && mem.file) return mem;
+    const db = await openBatchCacheDb();
+    if (!db) return null;
+    const rec = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(numId);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!rec || !rec.arrayBuffer) return null;
+    try {
+      const file = new File([rec.arrayBuffer], rec.fileName || 'workbook.xlsx', {
+        type: rec.mimeType || 'application/octet-stream',
+      });
+      const entry = {
+        id: numId,
+        fileName: rec.fileName,
+        sheetName: rec.sheetName,
+        rowCount: rec.rowCount,
+        isConfirmed: Boolean(rec.isConfirmed),
+        file,
+      };
+      memoryFileCache.set(numId, entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  async function updateCachedBatchConfirmed(id, isConfirmed) {
+    const numId = Number(id);
+    if (!numId) return;
+    const mem = memoryFileCache.get(numId);
+    if (mem) mem.isConfirmed = Boolean(isConfirmed);
+    const db = await openBatchCacheDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.get(numId);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (rec) {
+            rec.isConfirmed = Boolean(isConfirmed);
+            store.put(rec);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async function deleteCachedBatchFile(id) {
+    const numId = Number(id);
+    if (!numId) return;
+    memoryFileCache.delete(numId);
+    const db = await openBatchCacheDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(numId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
   function serializeWorkspaceFilterState() {
     return {
+      batchSig: batchSigOf(activeBatch),
       filters: state.filters,
       sort: state.sort,
       group: 'all',
@@ -239,7 +407,8 @@
 
     state.scope = saved.scope === 'ALL' || validCols.has(saved.scope) ? saved.scope : 'ALL';
     state.exact = Boolean(saved.exact);
-    state.year = String(saved.year || 'ALL') || 'ALL';
+    const savedYear = String(saved.year || 'ALL').trim();
+    state.year = !savedYear || savedYear.toUpperCase() === 'ALL' ? 'ALL' : savedYear;
     state.page = 1;
 
     if (Array.isArray(saved.visibleCols)) {
@@ -270,7 +439,10 @@
     return true;
   }
 
-  async function restoreBatchFilterState(batchId) {
+  async function restoreBatchFilterState(batchMeta) {
+    const batchId = typeof batchMeta === 'object' ? batchMeta?.id : batchMeta;
+    const expectedSig = typeof batchMeta === 'object' ? batchSigOf(batchMeta) : '';
+    if (!batchId) return;
     let restored = null;
     try {
       const res = await api(`/api/batches/${batchId}/filter-state`);
@@ -284,7 +456,12 @@
     if (!restored) {
       try {
         const raw = localStorage.getItem(`${LS_BATCH_PREFIX}${batchId}`);
-        if (raw) restored = JSON.parse(raw);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (!expectedSig || parsed.batchSig === expectedSig)) {
+            restored = parsed;
+          }
+        }
       } catch {
         restored = null;
       }
@@ -357,7 +534,14 @@
     populateBatchSelect(batchesCache);
 
     const openId = Number(new URLSearchParams(window.location.search).get('batch') || 0);
-    const target = batchesCache.find((b) => b.id === openId);
+    let target = batchesCache.find((b) => b.id === openId);
+    if (!target && openId) {
+      const cached = await getCachedBatchFile(openId);
+      if (cached && cached.file) {
+        const restored = await tryRestoreActiveBatch(openId);
+        if (restored) target = restored;
+      }
+    }
     if (target) await loadBatch(target);
     else showEmptyState();
   }
@@ -425,7 +609,10 @@
     lastCategoryKey = '';
     setSearchValue('');
     syncSearchSettingsUI();
-    if (els.yearFilter) els.yearFilter.value = 'ALL';
+    if (els.yearFilter) {
+      els.yearFilter.innerHTML = '<option value="ALL">All Years</option>';
+      els.yearFilter.value = 'ALL';
+    }
     if ($('category-filter-select')) $('category-filter-select').value = '';
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
     if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
@@ -436,6 +623,7 @@
 
   async function loadBatch(batchMeta, options = {}) {
     activeBatch = batchMeta;
+    showWorkspaceFeedback('');
     resetViewState();
     state.allColumns = batchMeta.columns || [];
     state.columns = state.allColumns;
@@ -454,7 +642,7 @@
     renderCategoryDropdown();
     renderColumnsButtonTag();
     if (!options.resetFilters) {
-      await restoreBatchFilterState(batchMeta.id);
+      await restoreBatchFilterState(batchMeta);
     } else {
       await clearSavedBatchFilterState(batchMeta.id);
     }
@@ -463,37 +651,175 @@
     renderColumnsButtonTag();
     renderActiveFilters();
     renderSavedPresetsSelect();
-    await refreshAll();
+    await refreshAll({
+      loadingTitle: `Loading ${batchMeta.fileName || 'Workspace'}…`,
+      loadingDetail: 'Computing KPI stat cards, data grid rows, and analytics charts…',
+    });
   }
 
   let seqRows = 0;
   let seqAn = 0;
   let busy = 0;
-  function beginBusy() {
+  let filterOverlayCount = 0;
+  let filterOverlayHideTimer = null;
+
+  function describeFilterAction(opts = {}) {
+    if (opts.loadingTitle || opts.loadingDetail) {
+      return {
+        title: opts.loadingTitle || 'Filtering Workspace…',
+        detail: opts.loadingDetail || 'Updating KPI stat cards, data grid, and charts…',
+      };
+    }
+    const yr = String(state.year || 'ALL').trim();
+    if (yr && yr.toUpperCase() !== 'ALL') {
+      return {
+        title: `Filtering Year ${yr}…`,
+        detail: `Loading KPI stat cards, data grid, and charts for Year ${yr}…`,
+      };
+    }
+    const activeCols = Object.keys(state.filters).length;
+    const q = getSearchValue();
+    if (activeCols || q) {
+      return {
+        title: 'Applying Workspace Filters…',
+        detail: 'Updating KPI stat cards, data grid, and charts across All Years…',
+      };
+    }
+    return {
+      title: 'Loading All Years…',
+      detail: 'Refreshing KPI stat cards, data grid, and charts for all years…',
+    };
+  }
+
+  function beginBusy(opts = {}) {
     busy += 1;
     const st = $('grid-status');
     if (st) st.textContent = 'Updating…';
     $('segregated-table')?.setAttribute('aria-busy', 'true');
+    if (opts.showOverlay) {
+      filterOverlayCount += 1;
+      clearTimeout(filterOverlayHideTimer);
+      const copy = describeFilterAction(opts);
+      const ov = $('filter-loading-overlay');
+      const titleEl = $('filter-loading-title');
+      const detailEl = $('filter-loading-detail');
+      if (titleEl) titleEl.textContent = copy.title;
+      if (detailEl) detailEl.textContent = copy.detail;
+      if (ov) ov.hidden = false;
+      return { showOverlay: true, startedAt: performance.now() };
+    }
+    return { showOverlay: false, startedAt: 0 };
   }
-  function endBusy() {
+
+  function endBusy(token) {
     busy = Math.max(0, busy - 1);
     if (!busy) $('segregated-table')?.setAttribute('aria-busy', 'false');
+    if (token && token.showOverlay) {
+      filterOverlayCount = Math.max(0, filterOverlayCount - 1);
+      if (filterOverlayCount === 0) {
+        const elapsed = performance.now() - token.startedAt;
+        const remaining = Math.max(0, 240 - elapsed);
+        filterOverlayHideTimer = setTimeout(() => {
+          if (filterOverlayCount === 0) {
+            const ov = $('filter-loading-overlay');
+            if (ov) ov.hidden = true;
+          }
+        }, remaining);
+      }
+    }
   }
-  async function refreshAll() {
+
+  async function tryRestoreActiveBatch(batchId) {
+    const numId = Number(batchId);
+    if (!numId) return null;
+    if (restorePromises.has(numId)) return restorePromises.get(numId);
+
+    const p = (async () => {
+      try {
+        const cached = await getCachedBatchFile(numId);
+        if (!cached || !cached.file) return null;
+        const file = cached.file;
+        const restoreOpts = {
+          silent: true,
+          restoreBatchId: numId,
+          restoreConfirmed: Boolean(activeBatch?.isConfirmed || cached.isConfirmed),
+        };
+        const DIRECT_LIMIT_BYTES = 2.8 * 1024 * 1024;
+        let restored = null;
+        if (file.size <= DIRECT_LIMIT_BYTES) {
+          try {
+            restored = await sendDirectUpload(file, file.name, false, restoreOpts);
+          } catch (err) {
+            if (err?.status === 413) {
+              restored = await uploadWorkbookInChunks(file, 1024 * 1024, restoreOpts);
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          const gzBlob = await tryGzipCsvBlob(file);
+          if (gzBlob && gzBlob.size <= DIRECT_LIMIT_BYTES) {
+            try {
+              restored = await sendDirectUpload(gzBlob, file.name, true, restoreOpts);
+            } catch (err) {
+              if (err?.status === 413) {
+                restored = await uploadWorkbookInChunks(file, 1024 * 1024, restoreOpts);
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            restored = await uploadWorkbookInChunks(file, 2 * 1024 * 1024, restoreOpts);
+          }
+        }
+        if (restored) {
+          if (!restored.isConfirmed && restoreOpts.restoreConfirmed) {
+            await api(`/api/batches/${restored.id}/confirm`, { method: 'POST' }).catch(() => {});
+            restored.isConfirmed = true;
+          }
+          batchesCache = [restored, ...batchesCache.filter((b) => b.id !== restored.id)];
+          if (activeBatch && activeBatch.id === numId) {
+            activeBatch = { ...activeBatch, ...restored };
+            if (restored.id !== numId) {
+              await cacheBatchFile(restored.id, restored, file);
+              if (window.history?.replaceState) {
+                window.history.replaceState(null, '', `/reports?batch=${restored.id}`);
+              }
+            }
+          }
+          populateBatchSelect(batchesCache);
+        }
+        return restored;
+      } catch {
+        return null;
+      } finally {
+        restorePromises.delete(numId);
+      }
+    })();
+
+    restorePromises.set(numId, p);
+    return p;
+  }
+
+  async function refreshAll(opts = {}) {
     const mr = ++seqRows;
     const ma = ++seqAn;
-    beginBusy();
+    const token = beginBusy({
+      showOverlay: opts.showOverlay !== false,
+      loadingTitle: opts.loadingTitle,
+      loadingDetail: opts.loadingDetail,
+    });
     try {
       await Promise.all([fetchRows(mr), fetchAnalytics(ma)]);
     } catch (e) {
       /* session ended, aborted, or request failed */
     } finally {
-      endBusy();
+      endBusy(token);
     }
   }
 
   // ---------- grid ----------
-  async function fetchRows(mine) {
+  async function fetchRows(mine, retryAttempt = 0) {
     if (!activeBatch) return;
     const qs = buildFilterParams();
     qs.set('category', 'all');
@@ -506,7 +832,19 @@
       if (err?.name === 'AbortError') return;
       throw err;
     }
-    if (!res.ok) return;
+    if (res.status === 404 && retryAttempt === 0) {
+      const restored = await tryRestoreActiveBatch(activeBatch.id);
+      if (restored) return fetchRows(mine, 1);
+      if (mine !== undefined && mine !== seqRows) return;
+      showWorkspaceFeedback('This uploaded workbook expired on the server worker after restart. Please re-upload your Excel file.');
+      if ($('grid-status')) $('grid-status').textContent = 'Workbook expired on server — please re-upload.';
+      return;
+    }
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      if ($('grid-status')) $('grid-status').textContent = errBody.error || `Unable to load rows (HTTP ${res.status}).`;
+      return;
+    }
     const data = await res.json();
     if (mine !== undefined && mine !== seqRows) return;
     state.rows = data.rows;
@@ -517,7 +855,7 @@
     state.totalRows = data.totalRows;
     if (state.page > data.totalPages) {
       state.page = data.totalPages;
-      return fetchRows(mine);
+      return fetchRows(mine, retryAttempt);
     }
     renderGrid(data);
     renderFindSummary(data);
@@ -660,13 +998,13 @@
 
   async function refreshRowsOnly() {
     const mine = ++seqRows;
-    beginBusy();
+    const token = beginBusy({ showOverlay: false });
     try {
       await fetchRows(mine);
     } catch (e) {
       /* ignored */
     } finally {
-      endBusy();
+      endBusy(token);
     }
   }
 
@@ -713,7 +1051,7 @@
   });
 
   // ---------- analytics, stat cards, pivots ----------
-  async function fetchAnalytics(mine) {
+  async function fetchAnalytics(mine, retryAttempt = 0) {
     if (!activeBatch) return;
     const qs = buildFilterParams();
     let res;
@@ -723,10 +1061,25 @@
       if (err?.name === 'AbortError') return;
       throw err;
     }
-    if (!res.ok) return;
+    if (res.status === 404 && retryAttempt === 0) {
+      const restored = await tryRestoreActiveBatch(activeBatch.id);
+      if (restored) return fetchAnalytics(mine, 1);
+      if (mine !== undefined && mine !== seqAn) return;
+      showWorkspaceFeedback('This uploaded workbook is no longer in server memory after restart. Please re-upload your Excel file to recompute stats & All Years.');
+      return;
+    }
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      showWorkspaceFeedback(errBody.error || `Could not load analytics (HTTP ${res.status}).`);
+      return;
+    }
     const an = await res.json();
     if (mine !== undefined && mine !== seqAn) return;
+    showWorkspaceFeedback('');
     fullAnalytics = an;
+    if (Number.isFinite(an.totalRows) && an.totalRows > 0) {
+      state.totalRows = an.totalRows;
+    }
     populateYears(an.availableYears || []);
     updateStatCards(an);
     renderCharts();
@@ -735,30 +1088,44 @@
   function populateYears(years) {
     const sel = els.yearFilter;
     if (!sel) return;
-    const want = ['ALL', ...years.map(String)];
-    const prevYear = state.year;
-    const targetYear = want.includes(state.year) ? state.year : 'ALL';
+    const cleanYears = (Array.isArray(years) ? years : []).map((y) => String(y).trim()).filter(Boolean);
+    const want = ['ALL', ...cleanYears];
+    const rawPrev = String(state.year || 'ALL').trim() || 'ALL';
+    const prevYear = rawPrev.toUpperCase() === 'ALL' ? 'ALL' : rawPrev;
+    const targetYear = want.includes(prevYear) ? prevYear : 'ALL';
     if (state.year !== targetYear) state.year = targetYear;
     const have = Array.from(sel.options).map((o) => o.value);
     if (want.join('|') !== have.join('|')) {
-      sel.innerHTML = years.length
-        ? '<option value="ALL">All Years</option>' + years.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
+      sel.innerHTML = cleanYears.length
+        ? '<option value="ALL">All Years</option>' + cleanYears.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
         : '<option value="ALL">All Years</option>';
     }
     if (sel.value !== targetYear) sel.value = targetYear;
     if (prevYear !== targetYear) {
       renderActiveFilters();
       saveActiveFilterState();
+      refreshAll({
+        loadingTitle: 'Loading All Years…',
+        loadingDetail: 'Selected year had no rows in this workbook — showing All Years across KPI stat cards, data grid, and charts…',
+      });
     }
   }
   els.yearFilter?.addEventListener('change', () => {
-    state.year = els.yearFilter?.value || 'ALL';
+    const raw = String(els.yearFilter?.value || 'ALL').trim();
+    const nextYear = !raw || raw.toUpperCase() === 'ALL' ? 'ALL' : raw;
+    state.year = nextYear;
     state.page = 1;
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
     if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
     renderActiveFilters();
     saveActiveFilterState();
-    refreshAll();
+    refreshAll({
+      loadingTitle: nextYear === 'ALL' ? 'Loading All Years…' : `Filtering Year ${nextYear}…`,
+      loadingDetail:
+        nextYear === 'ALL'
+          ? 'Refreshing KPI stat cards, data grid, and charts for All Years…'
+          : `Updating KPI stat cards, data grid, and charts for Year ${nextYear}…`,
+    });
   });
   els.batchSelect?.addEventListener('change', async () => {
     const b = batchesCache.find((x) => String(x.id) === els.batchSelect.value);
@@ -1137,7 +1504,10 @@
     if (yBtn) {
       state.year = 'ALL';
       if (els.yearFilter) els.yearFilter.value = 'ALL';
-      afterFilterChange();
+      afterFilterChange({
+        loadingTitle: 'Loading All Years…',
+        loadingDetail: 'Restoring KPI stat cards, data grid, and charts for All Years…',
+      });
       return;
     }
     const sBtn = e.target.closest('[data-clear-search]');
@@ -1179,7 +1549,7 @@
     renderCategoryDropdown();
     renderActiveFilters();
     if (!opts.skipSave) saveActiveFilterState();
-    refreshAll();
+    refreshAll({ loadingTitle: opts.loadingTitle, loadingDetail: opts.loadingDetail });
   }
 
   // ---- Saved Filters Presets UI ----
@@ -1312,24 +1682,26 @@
       : '<div class="muted-meta" style="padding:10px;">No matching columns.</div>';
   }
 
-  async function openPopover(key, btn) {
+  async function openPopover(key, btn, retryAttempt = 0) {
     if (!activeBatch) return;
-    closeAllPopovers('cat');
-    lastCategoryKey = key;
-    pop.mode = 'values';
-    pop.key = key;
-    pop.btn = btn;
-    pop.didClear = false;
-    const meta = state.allColumns.find((c) => c.key === key);
-    $('cat-pop-title').textContent = meta?.label || 'Category';
-    $('cat-pop-search').value = '';
-    $('cat-pop-search').placeholder = 'Search values...';
-    if ($('cat-pop-actions')) $('cat-pop-actions').hidden = false;
-    if ($('cat-pop-foot')) $('cat-pop-foot').hidden = false;
-    $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Loading values…</div>';
-    positionFloatingPopover($('cat-popover'), btn, 320);
-    $('cat-popover').hidden = false;
-    syncPopoverPanelLayer();
+    if (retryAttempt === 0) {
+      closeAllPopovers('cat');
+      lastCategoryKey = key;
+      pop.mode = 'values';
+      pop.key = key;
+      pop.btn = btn;
+      pop.didClear = false;
+      const meta = state.allColumns.find((c) => c.key === key);
+      $('cat-pop-title').textContent = meta?.label || 'Category';
+      $('cat-pop-search').value = '';
+      $('cat-pop-search').placeholder = 'Search values...';
+      if ($('cat-pop-actions')) $('cat-pop-actions').hidden = false;
+      if ($('cat-pop-foot')) $('cat-pop-foot').hidden = false;
+      $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Loading values…</div>';
+      positionFloatingPopover($('cat-popover'), btn, 320);
+      $('cat-popover').hidden = false;
+      syncPopoverPanelLayer();
+    }
 
     const qs = buildFilterParams();
     qs.set('key', key);
@@ -1339,6 +1711,12 @@
     } catch (err) {
       if (err?.name === 'AbortError') return;
       $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Could not load values.</div>';
+      return;
+    }
+    if (res.status === 404 && retryAttempt === 0) {
+      const restored = await tryRestoreActiveBatch(activeBatch.id);
+      if (restored) return openPopover(key, btn, 1);
+      $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Workbook expired on server — please re-upload.</div>';
       return;
     }
     if (!res.ok) {
@@ -1657,7 +2035,11 @@
     closeAllPopovers();
     renderColumnsButtonTag();
     clearSavedBatchFilterState(activeBatch?.id);
-    afterFilterChange({ skipSave: true });
+    afterFilterChange({
+      skipSave: true,
+      loadingTitle: 'Loading All Years…',
+      loadingDetail: 'Cleared all filters and restored All Years across KPI stat cards, data grid, and charts…',
+    });
   });
 
   function resolveCompanyColor(name, fallbackIdx) {
@@ -2097,22 +2479,24 @@
     }
   }
 
-  function sendDirectUpload(blobOrFile, filename, isGzip) {
+  function sendDirectUpload(blobOrFile, filename, isGzip, opts = {}) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/upload', true);
       xhr.withCredentials = true;
       if (isGzip) xhr.setRequestHeader('X-Compressed', 'gzip');
+      if (opts.restoreBatchId) xhr.setRequestHeader('X-Restore-Batch-Id', String(opts.restoreBatchId));
+      if (opts.restoreConfirmed !== undefined) xhr.setRequestHeader('X-Restore-Confirmed', opts.restoreConfirmed ? '1' : '0');
 
       xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
+        if (!opts.silent && ev.lengthComputable && ev.total > 0) {
           const p = 10 + (ev.loaded / ev.total) * 65;
           setUploadProgress(p, p >= 74 ? 'Parsing Raw Data sheet & classifying columns A–AN...' : `Uploading ${filename}...`);
         }
       };
 
       xhr.upload.onload = () => {
-        setUploadProgress(82, 'Parsing Excel rows & analytics...');
+        if (!opts.silent) setUploadProgress(82, 'Parsing Excel rows & analytics...');
       };
 
       xhr.onload = () => {
@@ -2128,7 +2512,7 @@
           body = {};
         }
         if (xhr.status >= 200 && xhr.status < 300) {
-          setUploadProgress(100, 'Conversion complete!');
+          if (!opts.silent) setUploadProgress(100, 'Conversion complete!');
           resolve(body);
         } else {
           const err = new Error(
@@ -2177,7 +2561,7 @@
     }
   }
 
-  async function uploadWorkbookInChunks(file, initialChunkBytes = 2 * 1024 * 1024) {
+  async function uploadWorkbookInChunks(file, initialChunkBytes = 2 * 1024 * 1024, opts = {}) {
     let chunkSize = initialChunkBytes;
     for (let attempt = 0; attempt < 2; attempt++) {
       const uploadId = makeUploadId();
@@ -2185,10 +2569,12 @@
       let hit413 = false;
 
       for (let i = 0; i < totalChunks; i++) {
-        setUploadProgress(
-          10 + ((i + 0.2) / totalChunks) * 68,
-          `Uploading ${file.name} (part ${i + 1} of ${totalChunks})...`,
-        );
+        if (!opts.silent) {
+          setUploadProgress(
+            10 + ((i + 0.2) / totalChunks) * 68,
+            `Uploading ${file.name} (part ${i + 1} of ${totalChunks})...`,
+          );
+        }
         try {
           await sendOneChunk(uploadId, file, i, totalChunks, chunkSize);
         } catch (err) {
@@ -2199,24 +2585,31 @@
           }
           throw err;
         }
-        setUploadProgress(
-          10 + ((i + 1) / totalChunks) * 68,
-          i + 1 === totalChunks ? 'Finalizing workbook assembly...' : `Uploading ${file.name} (${i + 1}/${totalChunks})...`,
-        );
+        if (!opts.silent) {
+          setUploadProgress(
+            10 + ((i + 1) / totalChunks) * 68,
+            i + 1 === totalChunks ? 'Finalizing workbook assembly...' : `Uploading ${file.name} (${i + 1}/${totalChunks})...`,
+          );
+        }
       }
 
       if (hit413) continue;
 
       for (let workerRetry = 0; workerRetry < 2; workerRetry++) {
-        setUploadProgress(84, 'Parsing Excel rows & analytics...');
+        if (!opts.silent) setUploadProgress(84, 'Parsing Excel rows & analytics...');
+        const completeHeaders = { 'Content-Type': 'application/json' };
+        if (opts.restoreBatchId) completeHeaders['X-Restore-Batch-Id'] = String(opts.restoreBatchId);
+        if (opts.restoreConfirmed !== undefined) completeHeaders['X-Restore-Confirmed'] = opts.restoreConfirmed ? '1' : '0';
         const completeRes = await fetch('/api/upload/complete', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
+          headers: completeHeaders,
           body: JSON.stringify({
             uploadId,
             fileName: file.name,
             totalChunks,
+            restoreBatchId: opts.restoreBatchId || undefined,
+            restoreConfirmed: opts.restoreConfirmed || false,
           }),
         });
         if (completeRes.status === 401) {
@@ -2233,7 +2626,7 @@
         if (!completeRes.ok) {
           throw new Error(body.error || `Upload assembly failed (HTTP ${completeRes.status}).`);
         }
-        setUploadProgress(100, 'Conversion complete!');
+        if (!opts.silent) setUploadProgress(100, 'Conversion complete!');
         return body;
       }
       throw new Error('Upload workers rotated before assembly finished. Please try uploading again.');
@@ -2243,32 +2636,19 @@
 
   async function handleFileUpload(file) {
     if (!file) return;
-    const fb = $('upload-feedback');
-    if (fb) {
-      fb.hidden = true;
-      fb.textContent = '';
-    }
+    showWorkspaceFeedback('');
 
     const lower = (file.name || '').toLowerCase();
     if (lower.endsWith('.xls')) {
-      if (fb) {
-        fb.textContent = 'Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.';
-        fb.hidden = false;
-      }
+      showWorkspaceFeedback('Legacy .xls binary format is not supported directly. Please save the workbook as .xlsx or .csv and upload again.');
       return;
     }
     if (!lower.endsWith('.xlsx') && !lower.endsWith('.xlsm') && !lower.endsWith('.csv')) {
-      if (fb) {
-        fb.textContent = 'Unsupported format. Please upload .xlsx, .xlsm, or .csv.';
-        fb.hidden = false;
-      }
+      showWorkspaceFeedback('Unsupported format. Please upload .xlsx, .xlsm, or .csv.');
       return;
     }
     if (file.size > 100 * 1024 * 1024) {
-      if (fb) {
-        fb.textContent = 'File exceeds the 100 MB maximum upload limit.';
-        fb.hidden = false;
-      }
+      showWorkspaceFeedback('File exceeds the 100 MB maximum upload limit.');
       return;
     }
 
@@ -2306,15 +2686,16 @@
         }
       }
 
+      await cacheBatchFile(data.id, data, file);
       const batchesRes = await api(`/api/batches?include_id=${data.id}`);
-      batchesCache = await batchesRes.json();
+      const fetchedBatches = batchesRes.ok ? await batchesRes.json() : [];
+      batchesCache = fetchedBatches.some((b) => b.id === data.id) ? fetchedBatches : [data, ...fetchedBatches];
       if (els.batchSearch) els.batchSearch.value = '';
       populateBatchSelect(batchesCache);
       await loadBatch(data, { resetFilters: true });
     } catch (err) {
-      if (fb && err?.message !== 'Please sign in first.') {
-        fb.textContent = err?.message || 'Unable to upload Excel workbook.';
-        fb.hidden = false;
+      if (err?.message !== 'Please sign in first.') {
+        showWorkspaceFeedback(err?.message || 'Unable to upload Excel workbook.');
       }
     } finally {
       if (els.overlay) els.overlay.hidden = true;
@@ -2332,10 +2713,19 @@
     handleFileUpload(file);
   });
 
-  async function confirmActiveBatch(goNext) {
+  async function confirmActiveBatch(goNext, retryAttempt = 0) {
     if (!activeBatch) return;
-    await api(`/api/batches/${activeBatch.id}/confirm`, { method: 'POST' });
+    const res = await api(`/api/batches/${activeBatch.id}/confirm`, { method: 'POST' });
+    if (res.status === 404 && retryAttempt === 0) {
+      const restored = await tryRestoreActiveBatch(activeBatch.id);
+      if (restored) return confirmActiveBatch(goNext, 1);
+    }
+    if (!res.ok) {
+      showWorkspaceFeedback('Unable to confirm workbook on server. Please re-upload your Excel file.');
+      return;
+    }
     activeBatch.isConfirmed = true;
+    await updateCachedBatchConfirmed(activeBatch.id, true);
     if (els.banner) els.banner.hidden = true;
     if (els.modal) els.modal.hidden = true;
     if (goNext && pendingNavHref) window.location.href = pendingNavHref;
@@ -2344,7 +2734,8 @@
   async function rejectActiveBatch() {
     if (!activeBatch) return;
     const oldId = activeBatch.id;
-    await api(`/api/batches/${oldId}`, { method: 'DELETE' });
+    await api(`/api/batches/${oldId}`, { method: 'DELETE' }).catch(() => {});
+    await deleteCachedBatchFile(oldId);
     await clearSavedBatchFilterState(oldId);
     if (window.history?.replaceState) {
       window.history.replaceState(null, '', '/reports');
@@ -2421,7 +2812,7 @@
     });
   });
 
-  function triggerGridExport(kind) {
+  async function triggerGridExport(kind, retryAttempt = 0) {
     if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
     const qs = buildExportParams();
     const base = activeBatch.fileName.replace(/\.[^.]+$/, '');
@@ -2431,18 +2822,21 @@
       Object.keys(state.filters).length > 0 ||
       (Array.isArray(state.visibleCols) && state.visibleCols.length < state.allColumns.length);
     const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
-    if (kind === 'xlsx') {
-      window.__DOWNLOAD_BLOB__(
-        `/api/batches/${activeBatch.id}/export/excel?${qs}`,
-        `${base}_${suffix}.xlsx`,
-        'Exporting Grid to Excel...',
-      );
-    } else {
-      window.__DOWNLOAD_BLOB__(
-        `/api/batches/${activeBatch.id}/export/pdf?${qs}`,
-        `${base}_${suffix}.pdf`,
-        'Exporting Grid to PDF...',
-      ).catch((e) => alert(e.message));
+    const url =
+      kind === 'xlsx'
+        ? `/api/batches/${activeBatch.id}/export/excel?${qs}`
+        : `/api/batches/${activeBatch.id}/export/pdf?${qs}`;
+    const filename = `${base}_${suffix}.${kind === 'xlsx' ? 'xlsx' : 'pdf'}`;
+    const label = kind === 'xlsx' ? 'Exporting Grid to Excel...' : 'Exporting Grid to PDF...';
+    try {
+      await window.__DOWNLOAD_BLOB__(url, filename, label);
+    } catch (e) {
+      const msg = e?.message || '';
+      if (retryAttempt === 0 && /batch not found|\(404\)/i.test(msg)) {
+        const restored = await tryRestoreActiveBatch(activeBatch.id);
+        if (restored) return triggerGridExport(kind, 1);
+      }
+      showWorkspaceFeedback(msg || (kind === 'xlsx' ? 'Excel export failed.' : 'PDF export failed.'));
     }
   }
 
