@@ -8,7 +8,7 @@
   let graphConfig = null;
   let pendingNavHref = null;
   const charts = {};
-  const ranges = { line: 'fullYear', weekly: 'lastMonth', sla: 'fullYear' };
+  const ranges = { line: 'all', weekly: 'all', sla: 'all' };
 
   const state = {
     filters: {}, // { columnKey: [values] }
@@ -17,6 +17,11 @@
     scope: 'ALL', // "Search in" column
     exact: false,
     year: 'ALL',
+    chartPreset: 'all', // all | yesterday | lastMonth | lastYear | custom
+    dateFrom: '',
+    dateTo: '',
+    customMonth: '',
+    customYear: '',
     visibleCols: null, // null = all columns shown, array = explicit visible column keys
     columns: [],
     allColumns: [],
@@ -112,12 +117,101 @@
     return matched.length ? matched : state.allColumns;
   }
 
+  function localIsoToday() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function hasActiveChartDateFilter() {
+    return Boolean(
+      (state.chartPreset && state.chartPreset !== 'all') ||
+        state.dateFrom ||
+        state.dateTo ||
+        state.customMonth ||
+        state.customYear,
+    );
+  }
+
+  function formatChartDateLabel() {
+    const months = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    if (state.dateFrom && state.dateTo) {
+      return state.dateFrom === state.dateTo
+        ? `Date: ${state.dateFrom}`
+        : `Range: ${state.dateFrom} to ${state.dateTo}`;
+    }
+    if (state.dateFrom) return `From: ${state.dateFrom}`;
+    if (state.dateTo) return `To: ${state.dateTo}`;
+    if (state.customMonth && state.year && state.year !== 'ALL') {
+      return `${months[Number(state.customMonth)] || state.customMonth} ${state.year}`;
+    }
+    if (state.customMonth && state.customYear) {
+      return `${months[Number(state.customMonth)] || state.customMonth} ${state.customYear}`;
+    }
+    if (state.customMonth) return `Month: ${months[Number(state.customMonth)] || state.customMonth}`;
+    if (state.customYear) return `Year: ${state.customYear}`;
+    if (state.chartPreset === 'yesterday') return 'Yesterday';
+    if (state.chartPreset === 'lastWeek') return 'Last Week';
+    if (state.chartPreset === 'lastMonth') return 'Last Month';
+    if (state.chartPreset === 'lastYear') return 'Last Year';
+    return 'All Years';
+  }
+
+  function syncChartDateFilterUI() {
+    const tabs = $('chart-preset-tabs');
+    const activePreset = state.dateFrom || state.dateTo || state.customMonth || state.customYear ? 'custom' : (state.chartPreset || 'all');
+    if (tabs) {
+      tabs.querySelectorAll('[data-chart-preset]').forEach((b) => {
+        b.classList.toggle('active', b.getAttribute('data-chart-preset') === activePreset);
+      });
+    }
+    const df = $('chart-custom-date-from');
+    const dt = $('chart-custom-date-to');
+    const cm = $('chart-custom-month');
+    const cy = $('chart-custom-year');
+    if (df && df.value !== (state.dateFrom || '')) df.value = state.dateFrom || '';
+    if (dt && dt.value !== (state.dateTo || '')) dt.value = state.dateTo || '';
+    if (cm && cm.value !== (state.customMonth || '')) cm.value = state.customMonth || '';
+    if (cy) {
+      const wantY = state.customYear || (state.year && state.year !== 'ALL' ? state.year : '');
+      if (wantY && !Array.from(cy.options).some((o) => o.value === wantY)) {
+        const opt = document.createElement('option');
+        opt.value = wantY;
+        opt.textContent = wantY;
+        cy.appendChild(opt);
+      }
+      if (cy.value !== wantY) cy.value = wantY;
+    }
+    const resetBtn = $('btn-reset-chart-date');
+    if (resetBtn) resetBtn.hidden = !hasActiveChartDateFilter();
+    const badge = $('chart-date-scope-badge');
+    if (badge) {
+      const scopeLabel = hasActiveChartDateFilter()
+        ? formatChartDateLabel()
+        : state.year && state.year !== 'ALL'
+          ? `Year: ${state.year}`
+          : 'All Years';
+      badge.textContent = scopeLabel;
+      badge.classList.toggle('is-active', hasActiveChartDateFilter() || (state.year && state.year !== 'ALL'));
+    }
+  }
+
   function buildFilterParams() {
+    const exactSingle = state.dateFrom && state.dateFrom === state.dateTo ? state.dateFrom : '';
     return new URLSearchParams({
       q: getSearchValue(),
       qcol: state.scope,
       qmode: state.exact ? 'exact' : 'contains',
       year: state.year || 'ALL',
+      chartPreset: state.chartPreset || 'all',
+      dateFrom: state.dateFrom || '',
+      dateTo: state.dateTo || '',
+      customDate: exactSingle,
+      customMonth: state.customMonth || '',
+      customYear: state.customYear || '',
+      refDate: localIsoToday(),
       filters: Object.keys(state.filters).length ? JSON.stringify(state.filters) : '',
       sort1: state.sort[0]?.key || 'ROW_INDEX',
       dir1: state.sort[0]?.dir || 'asc',
@@ -336,6 +430,11 @@
       exact: Boolean(state.exact),
       q: getSearchValue(),
       year: state.year || 'ALL',
+      chartPreset: state.chartPreset || 'all',
+      dateFrom: state.dateFrom || '',
+      dateTo: state.dateTo || '',
+      customMonth: state.customMonth || '',
+      customYear: state.customYear || '',
       visibleCols: Array.isArray(state.visibleCols) ? [...state.visibleCols] : null,
     };
   }
@@ -409,6 +508,29 @@
     state.exact = Boolean(saved.exact);
     const savedYear = String(saved.year || 'ALL').trim();
     state.year = !savedYear || savedYear.toUpperCase() === 'ALL' ? 'ALL' : savedYear;
+    const legacySingle = /^\d{4}-\d{2}-\d{2}$/.test(String(saved.customDate || '').trim()) ? String(saved.customDate).trim() : '';
+    let df = /^\d{4}-\d{2}-\d{2}$/.test(String(saved.dateFrom || '').trim()) ? String(saved.dateFrom).trim() : '';
+    let dt = /^\d{4}-\d{2}-\d{2}$/.test(String(saved.dateTo || '').trim()) ? String(saved.dateTo).trim() : '';
+    if (!df && !dt && legacySingle) {
+      df = legacySingle;
+      dt = legacySingle;
+    }
+    if (df && dt && df > dt) [df, dt] = [dt, df];
+    state.dateFrom = df;
+    state.dateTo = dt;
+    state.customMonth = /^(0[1-9]|1[0-2])$/.test(String(saved.customMonth || '').trim()) ? String(saved.customMonth).trim() : '';
+    state.customYear = /^\d{4}$/.test(String(saved.customYear || '').trim()) ? String(saved.customYear).trim() : '';
+    if (state.customYear && state.year === 'ALL' && !state.dateFrom && !state.dateTo) {
+      state.year = state.customYear;
+      state.customYear = '';
+    }
+    const allowedPresets = new Set(['all', 'yesterday', 'lastWeek', 'lastMonth', 'lastYear', 'custom']);
+    const sp = String(saved.chartPreset || 'all').trim();
+    if (state.dateFrom || state.dateTo || state.customMonth || state.customYear) {
+      state.chartPreset = 'custom';
+    } else {
+      state.chartPreset = allowedPresets.has(sp) ? sp : 'all';
+    }
     state.page = 1;
 
     if (Array.isArray(saved.visibleCols)) {
@@ -424,6 +546,7 @@
 
     setSearchValue(String(saved.q || ''));
     syncSearchSettingsUI();
+    syncChartDateFilterUI();
     if (els.yearFilter) {
       if (state.year !== 'ALL' && !Array.from(els.yearFilter.options).some((o) => o.value === state.year)) {
         const opt = document.createElement('option');
@@ -486,6 +609,15 @@
           const filterCount = Object.keys(p.state?.filters || {}).length;
           const extras = [];
           if (p.state?.year && p.state.year !== 'ALL') extras.push(p.state.year);
+          if (p.state?.dateFrom || p.state?.dateTo) {
+            extras.push(p.state.dateFrom && p.state.dateTo ? `${p.state.dateFrom}..${p.state.dateTo}` : (p.state.dateFrom || p.state.dateTo));
+          } else if (p.state?.customDate) {
+            extras.push(p.state.customDate);
+          } else if (p.state?.customMonth || p.state?.customYear) {
+            extras.push([p.state.customMonth, p.state.customYear].filter(Boolean).join('/'));
+          } else if (p.state?.chartPreset && p.state.chartPreset !== 'all') {
+            extras.push(p.state.chartPreset);
+          }
           if (filterCount) extras.push(`${filterCount} col${filterCount === 1 ? '' : 's'}`);
           if (p.state?.q) extras.push('search');
           const tag = extras.length ? ` (${extras.join(', ')})` : '';
@@ -605,13 +737,23 @@
     state.scope = 'ALL';
     state.exact = false;
     state.year = 'ALL';
+    state.chartPreset = 'all';
+    state.dateFrom = '';
+    state.dateTo = '';
+    state.customMonth = '';
+    state.customYear = '';
     state.visibleCols = null;
     lastCategoryKey = '';
     setSearchValue('');
     syncSearchSettingsUI();
+    syncChartDateFilterUI();
     if (els.yearFilter) {
       els.yearFilter.innerHTML = '<option value="ALL">All Years</option>';
       els.yearFilter.value = 'ALL';
+    }
+    if ($('chart-custom-year')) {
+      $('chart-custom-year').innerHTML = '<option value="">All Years</option>';
+      $('chart-custom-year').value = '';
     }
     if ($('category-filter-select')) $('category-filter-select').value = '';
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
@@ -675,6 +817,13 @@
       return {
         title: `Filtering Year ${yr}…`,
         detail: `Loading KPI stat cards, data grid, and charts for Year ${yr}…`,
+      };
+    }
+    if (hasActiveChartDateFilter()) {
+      const label = formatChartDateLabel();
+      return {
+        title: `Filtering ${label}…`,
+        detail: `Syncing KPI stat cards, Excel grid, and charts for ${label}…`,
       };
     }
     const activeCols = Object.keys(state.filters).length;
@@ -916,6 +1065,59 @@
     });
   }
 
+  function syncHeaderFilterButtons() {
+    const head = $('reports-head');
+    if (!head) return;
+    head.querySelectorAll('button[data-th-filter]').forEach((btn) => {
+      const key = btn.getAttribute('data-th-filter');
+      const isActive = Boolean(key && state.filters[key]?.length);
+      btn.classList.toggle('is-active', isActive);
+      const th = btn.closest('th');
+      if (th) th.classList.toggle('has-col-filter', isActive);
+    });
+  }
+
+  const NON_RECORD_DATE_COL_RE = /\b(date\s*today|today|due\s*date|sla\s*due|required\s*end|run\s*date|print\s*date)\b/i;
+
+  function findFirstColByPatterns(columns, patterns) {
+    for (const pat of patterns) {
+      for (const c of columns) {
+        if (pat.test(String(c.label || '').trim().toLowerCase())) return c;
+      }
+    }
+    return null;
+  }
+
+  function resolveGridDateHelper(cols) {
+    const dateCol =
+      findFirstColByPatterns(cols, [
+        /^notif\.?\s*date$/,
+        /^notification\s*date$/,
+        /created\s*(on|date|at)|date\s*created/,
+        /^(report|order|posting|request|start|trans(action)?|entry|log|opened)\s*date$/,
+        /^created$/,
+        /^date$/,
+        /^completn\.?\s*date$/,
+        /completion\s*date|closed\s*date|finish.*date|end\s*date/,
+      ]) ||
+      cols.find((c) => c.isDate && !NON_RECORD_DATE_COL_RE.test(String(c.label || '')));
+    const yearCol = findFirstColByPatterns(cols, [/^year$/, /^year2$/, /^fiscal\s*year$/]);
+    const dateIdx = dateCol ? cols.findIndex((c) => c.key === dateCol.key) : -1;
+    const yearIdx = yearCol ? cols.findIndex((c) => c.key === yearCol.key) : -1;
+    const needsHelper = (dateIdx >= 4 || (dateIdx === -1 && yearIdx >= 4)) && Boolean(dateCol || yearCol);
+    return needsHelper ? { dateCol, yearCol } : null;
+  }
+
+  function buildGridScopeLabel() {
+    const parts = [];
+    if (state.year && state.year !== 'ALL') parts.push(`Year ${state.year}`);
+    if (hasActiveChartDateFilter()) parts.push(formatChartDateLabel());
+    const colFilterCount = Object.values(state.filters || {}).filter((v) => Array.isArray(v) && v.length).length;
+    if (colFilterCount) parts.push(`${colFilterCount} col filter${colFilterCount === 1 ? '' : 's'}`);
+    if (getSearchValue()) parts.push(`Search: “${getSearchValue()}”`);
+    return parts.join(' · ');
+  }
+
   function renderGrid(data) {
     const head = $('reports-head');
     const body = $('reports-body');
@@ -924,13 +1126,43 @@
     state.columns = cols;
     const terms = searchTerms();
     const scope = state.scope;
+    const dateHelper = resolveGridDateHelper(cols);
+    const scopeLabel = buildGridScopeLabel();
+    const gridTitle = $('grid-title');
+    if (gridTitle) {
+      gridTitle.textContent = scopeLabel ? `Data Grid · ${scopeLabel}` : 'Data Grid';
+    }
+    const helperTh = dateHelper
+      ? `<th title="Record date summary (${esc([dateHelper.dateCol?.label, dateHelper.yearCol?.label].filter(Boolean).join(' / '))})">Record Date</th>`
+      : '';
     head.innerHTML =
-      `<tr><th class="sortable" data-sort-key="ROW_INDEX" title="Click to sort by Excel row">Row #${state.sort[0]?.key === 'ROW_INDEX' ? sortMark('ROW_INDEX') : ''}</th>` +
-      cols.map((c) => `<th class="sortable" data-sort-key="${esc(c.key)}" title="Click to sort · Shift+click for 2nd sort">${esc(c.label)}${sortMark(c.key)}</th>`).join('') +
+      `<tr><th class="sortable" data-sort-key="ROW_INDEX" title="Click to sort by Excel row">Row #${state.sort[0]?.key === 'ROW_INDEX' ? sortMark('ROW_INDEX') : ''}</th>${helperTh}` +
+      cols
+        .map((c) => {
+          const isFiltered = Boolean(state.filters[c.key]?.length);
+          return `<th class="sortable${isFiltered ? ' has-col-filter' : ''}" data-sort-key="${esc(c.key)}" title="Click header to sort · Click ▾ to filter column">${
+            `<div class="th-inner"><span class="th-label">${esc(c.label)}${sortMark(c.key)}</span>` +
+            `<button type="button" class="th-filter-btn${isFiltered ? ' is-active' : ''}" data-th-filter="${esc(c.key)}" title="Filter ${esc(c.label)}" aria-label="Filter ${esc(c.label)}">▾</button></div>`
+          }</th>`;
+        })
+        .join('') +
       '</tr>';
     const offset = (data.page - 1) * (data.pageSize || PAGE_SIZE);
     body.innerHTML = data.rows
       .map((r, i) => {
+        let helperTd = '';
+        if (dateHelper) {
+          const dRaw = dateHelper.dateCol ? r.cells[dateHelper.dateCol.key] : '';
+          const yRaw = dateHelper.yearCol ? r.cells[dateHelper.yearCol.key] : '';
+          const dStr = dRaw !== null && dRaw !== undefined && String(dRaw).trim() !== '' ? String(dRaw).trim() : '';
+          const yStr = yRaw !== null && yRaw !== undefined && String(yRaw).trim() !== '' ? String(yRaw).trim() : '';
+          let combined = dStr;
+          if (yStr) {
+            if (!dStr) combined = yStr;
+            else if (!dStr.includes(yStr)) combined = `${dStr} · ${yStr}`;
+          }
+          helperTd = `<td class="tabular">${esc(combined || '—')}</td>`;
+        }
         const cells = cols
           .map((c) => {
             const raw = r.cells[c.key];
@@ -939,18 +1171,18 @@
             return `<td>${useHl ? highlight(shown, terms) : esc(shown)}</td>`;
           })
           .join('');
-        return `<tr data-ri="${i}" data-pos="${offset + i + 1}"><td class="num">${esc(r.rowIndex)}</td>${cells}</tr>`;
+        return `<tr data-ri="${i}" data-pos="${offset + i + 1}"><td class="num">${esc(r.rowIndex)}</td>${helperTd}${cells}</tr>`;
       })
       .join('');
     if (!data.rows.length) {
-      body.innerHTML = `<tr><td colspan="${cols.length + 1}" class="empty-row">No rows match the current filters / search.</td></tr>`;
+      body.innerHTML = `<tr><td colspan="${cols.length + 1 + (dateHelper ? 1 : 0)}" class="empty-row">No rows match the current filters / search.</td></tr>`;
     }
 
     renderPagination(data.page, data.totalPages);
     const first = data.filteredRows ? offset + 1 : 0;
     const last = offset + data.rows.length;
     $('grid-status').textContent =
-      `Showing ${fmt(first)}–${fmt(last)} of ${fmt(data.filteredRows)} matching rows (${fmt(data.totalRows)} total) · ${cols.length} of ${state.allColumns.length} columns`;
+      `Showing ${fmt(first)}–${fmt(last)} of ${fmt(data.filteredRows)} matching rows (${fmt(data.totalRows)} total) · ${cols.length} of ${state.allColumns.length} columns${scopeLabel ? ` · ${scopeLabel}` : ''}`;
   }
 
   function renderFindSummary(data) {
@@ -968,6 +1200,18 @@
   }
 
   $('reports-head')?.addEventListener('click', (e) => {
+    const filterBtn = e.target.closest('button[data-th-filter]');
+    if (filterBtn) {
+      e.stopPropagation();
+      const colKey = filterBtn.getAttribute('data-th-filter');
+      const catPop = $('cat-popover');
+      if (catPop && !catPop.hidden && pop.mode === 'values' && pop.key === colKey && pop.btn === filterBtn) {
+        closePopover();
+      } else if (colKey) {
+        openPopover(colKey, filterBtn);
+      }
+      return;
+    }
     const th = e.target.closest('th[data-sort-key]');
     if (!th) return;
     toggleSort(th.getAttribute('data-sort-key'), e.shiftKey);
@@ -1086,27 +1330,40 @@
   }
 
   function populateYears(years) {
-    const sel = els.yearFilter;
-    if (!sel) return;
     const cleanYears = (Array.isArray(years) ? years : []).map((y) => String(y).trim()).filter(Boolean);
-    const want = ['ALL', ...cleanYears];
+    const sel = els.yearFilter;
     const rawPrev = String(state.year || 'ALL').trim() || 'ALL';
     const prevYear = rawPrev.toUpperCase() === 'ALL' ? 'ALL' : rawPrev;
+    const want = ['ALL', ...cleanYears];
     const targetYear = want.includes(prevYear) ? prevYear : 'ALL';
     if (state.year !== targetYear) state.year = targetYear;
-    const have = Array.from(sel.options).map((o) => o.value);
-    if (want.join('|') !== have.join('|')) {
-      sel.innerHTML = cleanYears.length
-        ? '<option value="ALL">All Years</option>' + cleanYears.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
-        : '<option value="ALL">All Years</option>';
+
+    if (sel) {
+      const have = Array.from(sel.options).map((o) => o.value);
+      if (want.join('|') !== have.join('|')) {
+        sel.innerHTML = cleanYears.length
+          ? '<option value="ALL">All Years</option>' + cleanYears.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
+          : '<option value="ALL">All Years</option>';
+      }
+      if (sel.value !== targetYear) sel.value = targetYear;
     }
-    if (sel.value !== targetYear) sel.value = targetYear;
+
+    const customYrSel = $('chart-custom-year');
+    if (customYrSel) {
+      const cyWant = ['', ...cleanYears];
+      const cyHave = Array.from(customYrSel.options).map((o) => o.value);
+      if (cyWant.join('|') !== cyHave.join('|')) {
+        customYrSel.innerHTML = '<option value="">All Years</option>' + cleanYears.map((y) => `<option value="${esc(y)}">${esc(y)}</option>`).join('');
+      }
+    }
+    syncChartDateFilterUI();
+
     if (prevYear !== targetYear) {
       renderActiveFilters();
       saveActiveFilterState();
       refreshAll({
         loadingTitle: 'Loading All Years…',
-        loadingDetail: 'Selected year had no rows in this workbook — showing All Years across KPI stat cards, data grid, and charts…',
+        loadingDetail: 'Selected year had no rows in this workbook — showing All Years across stat cards, data grid, and charts…',
       });
     }
   }
@@ -1114,17 +1371,28 @@
     const raw = String(els.yearFilter?.value || 'ALL').trim();
     const nextYear = !raw || raw.toUpperCase() === 'ALL' ? 'ALL' : raw;
     state.year = nextYear;
+    state.customYear = '';
+    if (nextYear !== 'ALL') {
+      state.dateFrom = '';
+      state.dateTo = '';
+      if (state.chartPreset === 'lastYear' || state.chartPreset === 'yesterday' || state.chartPreset === 'lastWeek' || state.chartPreset === 'lastMonth') {
+        state.chartPreset = state.customMonth ? 'custom' : 'all';
+      } else if (state.chartPreset === 'custom' && !state.customMonth) {
+        state.chartPreset = 'all';
+      }
+    }
     state.page = 1;
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
     if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
+    syncChartDateFilterUI();
     renderActiveFilters();
     saveActiveFilterState();
     refreshAll({
       loadingTitle: nextYear === 'ALL' ? 'Loading All Years…' : `Filtering Year ${nextYear}…`,
       loadingDetail:
         nextYear === 'ALL'
-          ? 'Refreshing KPI stat cards, data grid, and charts for All Years…'
-          : `Updating KPI stat cards, data grid, and charts for Year ${nextYear}…`,
+          ? 'Refreshing Location, Area, Status & Main Work Center cards, data grid, and charts for All Years…'
+          : `Updating Location, Area, Status & Main Work Center cards, data grid, and charts for Year ${nextYear}…`,
     });
   });
   els.batchSelect?.addEventListener('change', async () => {
@@ -1140,22 +1408,79 @@
     await loadBatch(b);
   });
 
+  function renderDimensionStatCard(cardStat, ids, filteredRows, fallbackName) {
+    const valEl = $(ids.val);
+    const metaEl = $(ids.meta);
+    const distinctEl = $(ids.distinct);
+    const barEl = $(ids.bar);
+    const listEl = $(ids.list);
+    const total = Number(filteredRows || 0);
+    if (!cardStat || !cardStat.found) {
+      if (valEl) valEl.textContent = fmt(total);
+      if (distinctEl) distinctEl.textContent = `No ${fallbackName} col`;
+      if (metaEl) metaEl.textContent = `0 populated · ${fmt(total)} filtered rows`;
+      if (barEl) barEl.style.width = '0%';
+      if (listEl) listEl.innerHTML = `<li class="kpi-breakdown-empty">${total ? `${fmt(total)} filtered rows (${fallbackName} column not in sheet)` : 'No matching rows'}</li>`;
+      return;
+    }
+    const popCount = Number(cardStat.populatedCount || 0);
+    const distCount = Number(cardStat.distinctCount || 0);
+    const blankCount = Number(cardStat.blankCount || 0);
+    const covPct = total ? Math.min(100, Math.round((popCount / total) * 1000) / 10) : 0;
+    if (valEl) valEl.textContent = fmt(popCount);
+    if (distinctEl) distinctEl.textContent = `${fmt(distCount)} distinct`;
+    if (metaEl) {
+      metaEl.textContent = blankCount > 0
+        ? `of ${fmt(total)} filtered rows (${fmt(blankCount)} blank)`
+        : `of ${fmt(total)} filtered rows`;
+    }
+    if (barEl) barEl.style.width = `${covPct}%`;
+    if (listEl) {
+      const items = Array.isArray(cardStat.breakdown) ? cardStat.breakdown : [];
+      listEl.innerHTML = items.length
+        ? items
+            .map(
+              (b) => `<li class="kpi-breakdown-item" title="${esc(b.name)}: ${fmt(b.count)} (${b.pct}%)">` +
+                `<span class="kpi-breakdown-name">${esc(b.name)}</span>` +
+                `<span class="kpi-breakdown-count tabular">${fmt(b.count)} · ${b.pct}%</span>` +
+                `</li>`,
+            )
+            .join('')
+        : `<li class="kpi-breakdown-empty">${total ? 'No populated values in filter scope' : 'No matching rows'}</li>`;
+    }
+  }
+
   function updateStatCards(an) {
-    const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0);
-    $('stat-total-val').textContent = fmt(an.filteredRows);
-    $('stat-total-meta').textContent = `of ${fmt(state.totalRows)} total rows`;
-    $('stat-total-bar').style.width = `${pct(an.filteredRows, state.totalRows)}%`;
-    const closedPct = pct(an.closedCount, an.filteredRows);
-    $('stat-closed-val').textContent = fmt(an.closedCount);
-    $('stat-closed-pct').textContent = `Closure Rate (${closedPct}%)`;
-    $('stat-closed-bar').style.width = `${closedPct}%`;
-    $('stat-open-meta').textContent = `${fmt(an.openCount)} open`;
-    $('stat-ontime-val').textContent = fmt(an.onTimeCount);
-    $('stat-overdue-meta').textContent = `${fmt(an.overdueCount)} overdue`;
-    $('stat-sla-pct').textContent = `SLA Compliance (${an.slaCompliancePct}%)`;
-    $('stat-sla-bar').style.width = `${an.slaCompliancePct}%`;
-    $('stat-elapsed-val').textContent = `${an.avgElapsedDays}d`;
-    $('stat-age-meta').textContent = `Avg request age: ${an.avgRequestAge}d`;
+    const hs = an.headerStats || {};
+    const filteredRows = Number(an.filteredRows || 0);
+    renderDimensionStatCard(hs.location, {
+      val: 'stat-loc-val',
+      meta: 'stat-loc-meta',
+      distinct: 'stat-loc-distinct',
+      bar: 'stat-loc-bar',
+      list: 'stat-loc-list',
+    }, filteredRows, 'Location');
+    renderDimensionStatCard(hs.area, {
+      val: 'stat-area-val',
+      meta: 'stat-area-meta',
+      distinct: 'stat-area-distinct',
+      bar: 'stat-area-bar',
+      list: 'stat-area-list',
+    }, filteredRows, 'Area');
+    renderDimensionStatCard(hs.status, {
+      val: 'stat-status-val',
+      meta: 'stat-status-meta',
+      distinct: 'stat-status-distinct',
+      bar: 'stat-status-bar',
+      list: 'stat-status-list',
+    }, filteredRows, 'Status');
+    renderDimensionStatCard(hs.mainWorkCenter, {
+      val: 'stat-wc-val',
+      meta: 'stat-wc-meta',
+      distinct: 'stat-wc-distinct',
+      bar: 'stat-wc-bar',
+      list: 'stat-wc-list',
+    }, filteredRows, 'Main Work Center');
   }
 
   function parseSeriesDayKey(key) {
@@ -1200,6 +1525,7 @@
     const weekly = an.weeklySeries || [];
     const monthly = an.monthlySeries || [];
     const r = ranges[kind];
+    const shortDailyWindow = daily.length > 0 && daily.length <= 45 && (monthly.length <= 1 || Boolean(state.dateFrom || state.dateTo));
     if (kind === 'weekly') {
       if (r === 'lastWeek') {
         if (daily.length) return sliceDailyWindow(daily, 7);
@@ -1212,13 +1538,16 @@
         return monthly.slice(-3);
       }
       if (r === 'threeMonths') {
+        if (shortDailyWindow) return daily;
         if (weekly.length) return weekly.slice(-13);
         return sliceMonthlyWindow(monthly, 3);
       }
       if (r === 'all') {
+        if (shortDailyWindow) return daily;
         return weekly.length ? weekly : monthly;
       }
       // fullYear
+      if (shortDailyWindow) return daily;
       return weekly.length ? weekly.slice(-52) : sliceMonthlyWindow(monthly, 12);
     }
     if (r === 'lastMonth') {
@@ -1226,9 +1555,16 @@
       if (weekly.length) return weekly.slice(-5);
       return monthly.slice(-2);
     }
-    if (r === 'sixMonths') return sliceMonthlyWindow(monthly, 6);
-    if (r === 'all') return monthly;
-    // fullYear: latest 12 calendar months of the workbook (prevents 10-year carry-over backlog from crushing the active year)
+    if (r === 'sixMonths') {
+      if (shortDailyWindow) return daily;
+      return sliceMonthlyWindow(monthly, 6);
+    }
+    if (r === 'all') {
+      if (shortDailyWindow) return daily;
+      return monthly;
+    }
+    // fullYear
+    if (shortDailyWindow) return daily;
     return sliceMonthlyWindow(monthly, 12);
   }
   [['line-range-tabs', 'line'], ['weekly-range-tabs', 'weekly'], ['sla-range-tabs', 'sla']].forEach(([id, kind]) => {
@@ -1238,6 +1574,94 @@
       ranges[kind] = btn.getAttribute('data-range');
       $(id).querySelectorAll('.range-btn').forEach((b) => b.classList.toggle('active', b === btn));
       renderCharts();
+    });
+  });
+
+  // Chart & Excel Date Filter Bar listeners (Presets + From-To Date Range / Month / Year)
+  $('chart-preset-tabs')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-chart-preset]');
+    if (!btn) return;
+    const preset = btn.getAttribute('data-chart-preset') || 'all';
+    if (preset === 'custom') return;
+    state.chartPreset = preset;
+    state.dateFrom = '';
+    state.dateTo = '';
+    state.customMonth = '';
+    state.customYear = '';
+    if (preset !== 'all') {
+      state.year = 'ALL';
+      if (els.yearFilter) els.yearFilter.value = 'ALL';
+    }
+    syncChartDateFilterUI();
+    afterFilterChange();
+  });
+
+  function onCustomDateRangeChange() {
+    let fromVal = ($('chart-custom-date-from')?.value || '').trim();
+    let toVal = ($('chart-custom-date-to')?.value || '').trim();
+    if (fromVal && toVal && fromVal > toVal) {
+      [fromVal, toVal] = [toVal, fromVal];
+    }
+    state.dateFrom = fromVal;
+    state.dateTo = toVal;
+    if (fromVal || toVal) {
+      state.customMonth = '';
+      state.customYear = '';
+      state.chartPreset = 'custom';
+      state.year = 'ALL';
+      if (els.yearFilter) els.yearFilter.value = 'ALL';
+    } else if (!state.customMonth && !state.customYear) {
+      state.chartPreset = 'all';
+    }
+    syncChartDateFilterUI();
+    afterFilterChange();
+  }
+  $('chart-custom-date-from')?.addEventListener('change', onCustomDateRangeChange);
+  $('chart-custom-date-to')?.addEventListener('change', onCustomDateRangeChange);
+
+  function onCustomMonthOrYearChange() {
+    state.dateFrom = '';
+    state.dateTo = '';
+    state.customMonth = ($('chart-custom-month')?.value || '').trim();
+    const cy = ($('chart-custom-year')?.value || '').trim();
+    state.year = cy || 'ALL';
+    state.customYear = '';
+    if (els.yearFilter) els.yearFilter.value = state.year;
+    state.chartPreset = state.customMonth ? 'custom' : 'all';
+    syncChartDateFilterUI();
+    afterFilterChange();
+  }
+  $('chart-custom-month')?.addEventListener('change', onCustomMonthOrYearChange);
+  $('chart-custom-year')?.addEventListener('change', onCustomMonthOrYearChange);
+
+  $('btn-reset-chart-date')?.addEventListener('click', () => {
+    state.chartPreset = 'all';
+    state.dateFrom = '';
+    state.dateTo = '';
+    state.customMonth = '';
+    state.customYear = '';
+    state.year = 'ALL';
+    if (els.yearFilter) els.yearFilter.value = 'ALL';
+    syncChartDateFilterUI();
+    afterFilterChange();
+  });
+
+  document.querySelectorAll('.chart-date-cal-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      const targetId = btn.getAttribute('data-cal-target');
+      const input = targetId ? $(targetId) : null;
+      if (!input) return;
+      if (typeof input.showPicker === 'function') {
+        try {
+          input.showPicker();
+          return;
+        } catch {
+          /* fallback to focus */
+        }
+      }
+      input.focus();
+      input.click();
     });
   });
 
@@ -1277,10 +1701,26 @@
 
   function positionFloatingPopover(popoverEl, anchorEl, preferredWidth) {
     const panel = $('cat-panel');
-    if (!panel || !popoverEl || !anchorEl) return;
-    const pr = panel.getBoundingClientRect();
+    if (!popoverEl || !anchorEl) return;
     const br = anchorEl.getBoundingClientRect();
     const width = preferredWidth || popoverEl.offsetWidth || 320;
+    const useFixed = Boolean(anchorEl.closest?.('[data-th-filter]') || anchorEl.closest?.('#reports-head'));
+    if (useFixed) {
+      popoverEl.classList.add('is-fixed');
+      const left = Math.max(12, Math.min(br.left, Math.max(12, window.innerWidth - width - 12)));
+      let top = br.bottom + 4;
+      if (top + 380 > window.innerHeight && br.top > 380) {
+        top = Math.max(12, br.top - 380);
+      } else {
+        top = Math.max(12, Math.min(top, Math.max(12, window.innerHeight - 360)));
+      }
+      popoverEl.style.left = `${left}px`;
+      popoverEl.style.top = `${top}px`;
+      return;
+    }
+    popoverEl.classList.remove('is-fixed');
+    if (!panel) return;
+    const pr = panel.getBoundingClientRect();
     let left = br.left - pr.left;
     left = Math.max(8, Math.min(left, Math.max(8, pr.width - width - 8)));
     popoverEl.style.left = `${left}px`;
@@ -1481,6 +1921,9 @@
     if (state.year && state.year !== 'ALL') {
       chips.push(`<span class="chip"><strong>Year:</strong> ${esc(state.year)} <button type="button" class="chip-x" data-clear-year="true" aria-label="Remove year filter">✕</button></span>`);
     }
+    if (hasActiveChartDateFilter()) {
+      chips.push(`<span class="chip"><strong>Date Filter:</strong> ${esc(formatChartDateLabel())} <button type="button" class="chip-x" data-clear-chart-date="true" aria-label="Remove date filter">✕</button></span>`);
+    }
     const q = getSearchValue();
     if (q) {
       const scopeName = state.scope === 'ALL' ? '' : `${label(state.scope)}`;
@@ -1497,17 +1940,31 @@
       chips.push(`<span class="chip"><strong>Columns:</strong> ${state.visibleCols.length}/${state.allColumns.length} shown <button type="button" class="chip-x" data-reset-cols="true" aria-label="Show all columns">✕</button></span>`);
     }
     box.innerHTML = chips.join('');
+    syncHeaderFilterButtons();
   }
 
   $('active-filters')?.addEventListener('click', (e) => {
     const yBtn = e.target.closest('[data-clear-year]');
     if (yBtn) {
       state.year = 'ALL';
+      state.customYear = '';
       if (els.yearFilter) els.yearFilter.value = 'ALL';
+      syncChartDateFilterUI();
       afterFilterChange({
         loadingTitle: 'Loading All Years…',
-        loadingDetail: 'Restoring KPI stat cards, data grid, and charts for All Years…',
+        loadingDetail: 'Restoring stat cards, data grid, and charts for All Years…',
       });
+      return;
+    }
+    const cdBtn = e.target.closest('[data-clear-chart-date]');
+    if (cdBtn) {
+      state.chartPreset = 'all';
+      state.dateFrom = '';
+      state.dateTo = '';
+      state.customMonth = '';
+      state.customYear = '';
+      syncChartDateFilterUI();
+      afterFilterChange();
       return;
     }
     const sBtn = e.target.closest('[data-clear-search]');
@@ -1586,6 +2043,7 @@
       const q = getSearchValue();
       const parts = [];
       if (state.year && state.year !== 'ALL') parts.push(state.year);
+      if (hasActiveChartDateFilter()) parts.push(formatChartDateLabel());
       if (colNames.length) parts.push(colNames.join(' + '));
       if (q) parts.push(`"${q}"`);
       inp.value = parts.length ? parts.join(' · ') : `${activeBatch?.fileName || 'Workspace'} View`;
@@ -1697,6 +2155,8 @@
       $('cat-pop-search').placeholder = 'Search values...';
       if ($('cat-pop-actions')) $('cat-pop-actions').hidden = false;
       if ($('cat-pop-foot')) $('cat-pop-foot').hidden = false;
+      const clrColBtn = $('cat-clear-col');
+      if (clrColBtn) clrColBtn.hidden = !state.filters[key]?.length;
       $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Loading values…</div>';
       positionFloatingPopover($('cat-popover'), btn, 320);
       $('cat-popover').hidden = false;
@@ -1807,6 +2267,12 @@
     pop.didClear = true;
     renderPopList();
   });
+  $('cat-clear-col')?.addEventListener('click', () => {
+    if (pop.mode !== 'values' || !pop.key) return;
+    delete state.filters[pop.key];
+    closePopover();
+    afterFilterChange();
+  });
   $('cat-pop-apply')?.addEventListener('click', () => {
     const chosen = effectivePopSelection();
     if (pop.mode !== 'values' || !pop.key || chosen.length === 0) return;
@@ -1826,8 +2292,12 @@
   });
   function closePopover() {
     const p = $('cat-popover');
-    if (p) p.hidden = true;
+    if (p) {
+      p.hidden = true;
+      p.classList.remove('is-fixed');
+    }
     pop.key = null;
+    pop.btn = null;
     const sel = $('category-filter-select');
     if (sel) sel.value = '';
     syncPopoverPanelLayer();
@@ -1970,7 +2440,7 @@
       !catPop.hidden &&
       e.__lgInsidePop !== 'cat' &&
       !path.includes(catPop) &&
-      (!target || (!catPop.contains(target) && !target.closest?.('#btn-open-cat-popover') && !target.closest?.('#category-filter-select')))
+      (!target || (!catPop.contains(target) && !target.closest?.('#btn-open-cat-popover') && !target.closest?.('#category-filter-select') && !target.closest?.('[data-th-filter]')))
     ) {
       closePopover();
     }
@@ -2024,10 +2494,16 @@
     state.scope = 'ALL';
     state.exact = false;
     state.year = 'ALL';
+    state.chartPreset = 'all';
+    state.dateFrom = '';
+    state.dateTo = '';
+    state.customMonth = '';
+    state.customYear = '';
     state.visibleCols = null;
     lastCategoryKey = '';
     setSearchValue('');
     syncSearchSettingsUI();
+    syncChartDateFilterUI();
     if ($('category-filter-select')) $('category-filter-select').value = '';
     if (els.yearFilter) els.yearFilter.value = 'ALL';
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
@@ -2038,7 +2514,7 @@
     afterFilterChange({
       skipSave: true,
       loadingTitle: 'Loading All Years…',
-      loadingDetail: 'Cleared all filters and restored All Years across KPI stat cards, data grid, and charts…',
+      loadingDetail: 'Cleared all filters and restored All Years across stat cards, data grid, and charts…',
     });
   });
 
@@ -2262,20 +2738,30 @@
     const sumField = (arr, field) => arr.reduce((acc, item) => acc + Number(item[field] || 0), 0);
     const spanText = (arr, emptyMsg) =>
       arr.length ? (arr.length === 1 ? arr[0].label : `${arr[0].label} – ${arr[arr.length - 1].label}`) : emptyMsg;
+    const undatedCount = Number(fullAnalytics.rowsWithoutDateCount || 0);
+    const undatedNote = undatedCount > 0 ? ` (${fmt(undatedCount)} undated)` : '';
+    const wcTotal = wc.reduce((acc, w) => acc + Number(w.total || 0), 0);
+    const compTotal = comp.reduce((acc, c) => acc + Number(c.total || 0), 0);
 
     const c1Meta = $('chart1-scope-meta');
     if (c1Meta) {
       c1Meta.textContent = monthly.length
-        ? `${spanText(monthly)} · Intake: ${fmt(sumField(monthly, 'total'))} · Closed: ${fmt(sumField(monthly, 'closed'))}`
-        : 'No date column values detected in active scope';
+        ? `${spanText(monthly)} · Intake: ${fmt(sumField(monthly, 'total'))} · Closed: ${fmt(sumField(monthly, 'closed'))}${undatedNote}`
+        : `No date values detected in ${fmt(fullAnalytics.filteredRows)} filtered rows`;
+    }
+    const c2Meta = $('chart2-scope-meta');
+    if (c2Meta) {
+      c2Meta.textContent = wc.length
+        ? `Synced with ${fmt(wcTotal)} of ${fmt(fullAnalytics.filteredRows)} Excel rows (On Time + Overdue + Open)`
+        : 'No Work Center / category rows in active scope';
     }
 
     const weeklyType = graphConfig.chartTypes?.weeklyVolume || 'bar';
     const c3Meta = $('chart3-scope-meta');
     if (c3Meta) {
       c3Meta.textContent = weekly.length
-        ? `${spanText(weekly)} · Intake: ${fmt(sumField(weekly, 'total'))} · Closed: ${fmt(sumField(weekly, 'closed'))} · Overdue: ${fmt(sumField(weekly, 'overdue'))}`
-        : 'No date column values detected in active scope';
+        ? `${spanText(weekly)} · Intake: ${fmt(sumField(weekly, 'total'))} · Closed: ${fmt(sumField(weekly, 'closed'))} · Overdue: ${fmt(sumField(weekly, 'overdue'))}${undatedNote}`
+        : `No date values detected in ${fmt(fullAnalytics.filteredRows)} filtered rows`;
     }
     makeOrReplace('chart-weekly', {
       type: weeklyType,
@@ -2338,8 +2824,14 @@
     const c4Meta = $('chart4-scope-meta');
     if (c4Meta) {
       c4Meta.textContent = slaSeries.length
-        ? `${spanText(slaSeries)} · On Time: ${fmt(slaOnSum)} · Overdue: ${fmt(slaOvSum)} · SLA: ${slaWinPct}%`
-        : 'No date column values detected in active scope';
+        ? `${spanText(slaSeries)} · On Time: ${fmt(slaOnSum)} · Overdue: ${fmt(slaOvSum)} · SLA: ${slaWinPct}%${undatedNote}`
+        : `No date values detected in ${fmt(fullAnalytics.filteredRows)} filtered rows`;
+    }
+    const c5Meta = $('chart5-scope-meta');
+    if (c5Meta) {
+      c5Meta.textContent = comp.length
+        ? `Synced with ${fmt(compTotal)} of ${fmt(fullAnalytics.filteredRows)} Excel rows · AI brand colors`
+        : 'Automatically applies remembered AI company brand colors';
     }
     makeOrReplace('chart-monthly-sla', {
       type: 'bar',
@@ -2812,31 +3304,110 @@
     });
   });
 
+  function captureWorkspaceChartJpegs() {
+    const isDark = document.documentElement.classList.contains('dark');
+    const bgHex = isDark ? '#09090b' : '#ffffff';
+    const specs = [
+      { id: 'chart-monthly-line', title: $('title-monthly-line')?.textContent?.trim() || 'Intake & Closure Trend', wide: false },
+      { id: 'chart-workctr-bar', title: 'Work Center SLA Split', wide: false },
+      { id: 'chart-weekly', title: $('title-weekly-vol')?.textContent?.trim() || 'Weekly Volume', wide: false },
+      { id: 'chart-monthly-sla', title: 'SLA Compliance (%) vs Volume', wide: false },
+      { id: 'chart-company-breakdown', title: 'Company / Breakdown', wide: true },
+    ];
+    const captured = [];
+    for (const spec of specs) {
+      const src = $(spec.id);
+      if (!src || !src.width || !src.height) continue;
+      try {
+        const tmp = document.createElement('canvas');
+        tmp.width = src.width;
+        tmp.height = src.height;
+        const ctx = tmp.getContext('2d');
+        if (!ctx) continue;
+        ctx.fillStyle = bgHex;
+        ctx.fillRect(0, 0, tmp.width, tmp.height);
+        ctx.drawImage(src, 0, 0);
+        const dataUrl = tmp.toDataURL('image/jpeg', 0.9);
+        if (/^data:image\/jpeg;base64,/i.test(dataUrl)) {
+          captured.push({ title: spec.title, wide: spec.wide, dataUrl });
+        }
+      } catch {
+        /* ignore canvas capture errors */
+      }
+    }
+    return captured;
+  }
+
   async function triggerGridExport(kind, retryAttempt = 0) {
-    if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
+    if (!activeBatch) return;
     const qs = buildExportParams();
     const base = activeBatch.fileName.replace(/\.[^.]+$/, '');
     const isSubset =
       Boolean(getSearchValue()) ||
       (state.year && state.year !== 'ALL') ||
+      hasActiveChartDateFilter() ||
       Object.keys(state.filters).length > 0 ||
       (Array.isArray(state.visibleCols) && state.visibleCols.length < state.allColumns.length);
-    const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
-    const url =
-      kind === 'xlsx'
-        ? `/api/batches/${activeBatch.id}/export/excel?${qs}`
-        : `/api/batches/${activeBatch.id}/export/pdf?${qs}`;
+    const suffix = isSubset ? 'Filtered_Report' : 'Full_Report';
     const filename = `${base}_${suffix}.${kind === 'xlsx' ? 'xlsx' : 'pdf'}`;
-    const label = kind === 'xlsx' ? 'Exporting Grid to Excel...' : 'Exporting Grid to PDF...';
-    try {
-      await window.__DOWNLOAD_BLOB__(url, filename, label);
-    } catch (e) {
-      const msg = e?.message || '';
-      if (retryAttempt === 0 && /batch not found|\(404\)/i.test(msg)) {
-        const restored = await tryRestoreActiveBatch(activeBatch.id);
-        if (restored) return triggerGridExport(kind, 1);
+
+    if (kind === 'xlsx') {
+      if (!window.__DOWNLOAD_BLOB__) return;
+      const url = `/api/batches/${activeBatch.id}/export/excel?${qs}`;
+      try {
+        await window.__DOWNLOAD_BLOB__(url, filename, 'Exporting Filtered Excel Report...');
+      } catch (e) {
+        const msg = e?.message || '';
+        if (retryAttempt === 0 && /batch not found|\(404\)/i.test(msg)) {
+          const restored = await tryRestoreActiveBatch(activeBatch.id);
+          if (restored) return triggerGridExport(kind, 1);
+        }
+        showWorkspaceFeedback(msg || 'Excel export failed.');
       }
-      showWorkspaceFeedback(msg || (kind === 'xlsx' ? 'Excel export failed.' : 'PDF export failed.'));
+      return;
+    }
+
+    const pdfUrl = `/api/batches/${activeBatch.id}/export/pdf?${qs}`;
+    const chartImages = captureWorkspaceChartJpegs();
+    window.__SET_PRINTING__?.(true, 'Exporting Filtered PDF Report...', 'Packaging Location, Area, Status & Work Center cards, charts, and filtered grid...');
+    try {
+      let res;
+      try {
+        res = await api(pdfUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chartImages }),
+        });
+      } catch (postErr) {
+        res = await api(pdfUrl, { method: 'GET' });
+      }
+      if (res && (res.status === 413 || res.status === 403 || res.status === 405)) {
+        res = await api(pdfUrl, { method: 'GET' });
+      }
+      if (res.status === 404 && retryAttempt === 0) {
+        const restored = await tryRestoreActiveBatch(activeBatch.id);
+        if (restored) {
+          window.__SET_PRINTING__?.(false);
+          return triggerGridExport('pdf', 1);
+        }
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `PDF export failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (e) {
+      showWorkspaceFeedback(e?.message || 'PDF export failed.');
+    } finally {
+      window.__SET_PRINTING__?.(false);
     }
   }
 
@@ -2847,24 +3418,78 @@
 
   document.getElementById('btn-export-graphs-pdf')?.addEventListener('click', async () => {
     if (!window.jspdf || !activeBatch) return;
-    window.__SET_PRINTING__?.(true, 'Printing Custom Graphs PDF...', 'Capturing charts and company color legends — please wait...');
+    window.__SET_PRINTING__?.(true, 'Printing Filtered Graphs PDF...', 'Capturing 4 Header Stat Cards, filtered charts, and legends...');
     try {
       await new Promise((r) => setTimeout(r, 80));
       const { jsPDF } = window.jspdf;
       const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+      const hs = fullAnalytics?.headerStats || {};
+      const filteredRows = Number(fullAnalytics?.filteredRows || 0);
+      const scopeParts = [];
+      if (state.year && state.year !== 'ALL') scopeParts.push(`Year: ${state.year}`);
+      if (hasActiveChartDateFilter()) scopeParts.push(formatChartDateLabel());
+      Object.entries(state.filters || {}).forEach(([k, vals]) => {
+        if (!Array.isArray(vals) || !vals.length) return;
+        const colLabel = state.allColumns.find((c) => c.key === k)?.label || k;
+        scopeParts.push(`${colLabel}: ${vals.slice(0, 3).join(', ')}${vals.length > 3 ? ` +${vals.length - 3}` : ''}`);
+      });
+      if (getSearchValue()) scopeParts.push(`Search: "${getSearchValue()}"`);
       doc.setFontSize(14);
-      doc.text(`LedgerGrid Custom Graphs — ${activeBatch.fileName}`, 32, 34);
+      doc.text(`LedgerGrid Filtered Report — ${activeBatch.fileName}`, 32, 30);
+      doc.setFontSize(9);
+      doc.text(`Filtered Rows: ${fmt(filteredRows)}${scopeParts.length ? ` | ${scopeParts.join(' · ')}` : ' | All Records'}`, 32, 46, { maxWidth: 760 });
+
+      const cardSpecs = [
+        ['Location', hs.location],
+        ['Area', hs.area],
+        ['Status', hs.status],
+        ['Main Work Center', hs.mainWorkCenter],
+      ];
+      cardSpecs.forEach(([label, st], i) => {
+        const cx = 32 + i * 195;
+        doc.setDrawColor(210);
+        doc.rect(cx, 56, 186, 66);
+        doc.setFontSize(8.5);
+        doc.text(`${label.toUpperCase()} (${fmt(st?.found ? st.populatedCount : filteredRows)})`, cx + 6, 70);
+        doc.setFontSize(7.5);
+        const topStr = st?.found && st.breakdown?.length
+          ? st.breakdown.slice(0, 3).map((b) => `${b.name}: ${b.count} (${b.pct}%)`).join(' | ')
+          : `${fmt(filteredRows)} filtered rows`;
+        doc.text(topStr.slice(0, 120), cx + 6, 86, { maxWidth: 174 });
+      });
+
+      const isDark = document.documentElement.classList.contains('dark');
+      const bgHex = isDark ? '#09090b' : '#ffffff';
       const canvases = [
         ...['chart-monthly-line', 'chart-workctr-bar', 'chart-weekly', 'chart-monthly-sla', 'chart-company-breakdown']
           .map((cid) => document.getElementById(cid))
           .filter(Boolean),
       ];
       canvases.forEach((c, idx) => {
-        if (idx > 0 && idx % 2 === 0) doc.addPage();
-        const y = idx % 2 === 0 ? 55 : 310;
-        doc.addImage(c.toDataURL('image/png', 1.0), 'PNG', 32, y, 760, 230);
+        if (idx === 0) {
+          const tmp = document.createElement('canvas');
+          tmp.width = c.width;
+          tmp.height = c.height;
+          const ctx = tmp.getContext('2d');
+          ctx.fillStyle = bgHex;
+          ctx.fillRect(0, 0, tmp.width, tmp.height);
+          ctx.drawImage(c, 0, 0);
+          doc.addImage(tmp.toDataURL('image/jpeg', 0.92), 'JPEG', 32, 132, 760, 410);
+          return;
+        }
+        const slotIdx = idx - 1;
+        if (slotIdx % 2 === 0) doc.addPage();
+        const y = slotIdx % 2 === 0 ? 48 : 308;
+        const tmp = document.createElement('canvas');
+        tmp.width = c.width;
+        tmp.height = c.height;
+        const ctx = tmp.getContext('2d');
+        ctx.fillStyle = bgHex;
+        ctx.fillRect(0, 0, tmp.width, tmp.height);
+        ctx.drawImage(c, 0, 0);
+        doc.addImage(tmp.toDataURL('image/jpeg', 0.92), 'JPEG', 32, y, 760, 235);
       });
-      doc.save(`${activeBatch.fileName.replace(/\.[^.]+$/, '')}_Custom_Graphs.pdf`);
+      doc.save(`${activeBatch.fileName.replace(/\.[^.]+$/, '')}_Filtered_Graphs.pdf`);
     } finally {
       window.__SET_PRINTING__?.(false);
     }

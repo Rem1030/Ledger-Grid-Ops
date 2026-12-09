@@ -243,6 +243,7 @@
               <div class="cat-pop-actions" id="cat-pop-actions">
                 <button type="button" id="cat-select-all" class="btn-sm">Select all</button>
                 <button type="button" id="cat-select-none" class="btn-sm">Clear</button>
+                <button type="button" id="cat-clear-col" class="btn-sm" hidden>Clear Filter</button>
                 <span id="cat-pop-count" class="muted-meta"></span>
               </div>
               <div id="cat-pop-list" class="cat-pop-list"></div>
@@ -279,30 +280,67 @@
               </div>
             </div>
 
-            <!-- Summary cards (display only) -->
-            <div class="stat-cards-grid">
-              <div class="card kpi-card kpi-static">
-                <div class="kpi-label"><span>Rows in View</span></div>
-                <div class="kpi-value tabular" id="stat-total-val">0</div>
-                <div class="kpi-meta tabular" id="stat-total-meta">of 0 total rows</div>
-                <div class="stat-bar"><div id="stat-total-bar" class="stat-bar-fill" style="width:100%;"></div></div>
+            <!-- 4 Header Stat Cards: Location, Area, Status, Main Work Center (filtered data only) -->
+            <div class="stat-cards-grid" id="header-stat-cards">
+              <div class="card kpi-card ops-stat-card" data-accent="sky">
+                <div class="kpi-card-head">
+                  <div class="ops-card-label">
+                    <span class="ops-card-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+                    </span>
+                    <span class="kpi-card-title">Location</span>
+                  </div>
+                  <span class="kpi-distinct-badge tabular" id="stat-loc-distinct">0 distinct</span>
+                </div>
+                <div class="kpi-value tabular" id="stat-loc-val">0</div>
+                <div class="kpi-meta tabular" id="stat-loc-meta">0 of 0 filtered rows</div>
+                <div class="stat-bar"><div id="stat-loc-bar" class="stat-bar-fill ops-bar-sky" style="width:0%;"></div></div>
+                <ul class="kpi-breakdown-list" id="stat-loc-list"></ul>
               </div>
-              <div class="card kpi-card kpi-static">
-                <div class="kpi-label"><span id="stat-closed-pct">Closure Rate (0%)</span></div>
-                <div class="kpi-value tabular" id="stat-closed-val">0</div>
-                <div class="kpi-meta tabular" id="stat-open-meta">0 open</div>
-                <div class="stat-bar"><div id="stat-closed-bar" class="stat-bar-fill" style="width:0%;"></div></div>
+              <div class="card kpi-card ops-stat-card" data-accent="indigo">
+                <div class="kpi-card-head">
+                  <div class="ops-card-label">
+                    <span class="ops-card-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                    </span>
+                    <span class="kpi-card-title">Area</span>
+                  </div>
+                  <span class="kpi-distinct-badge tabular" id="stat-area-distinct">0 distinct</span>
+                </div>
+                <div class="kpi-value tabular" id="stat-area-val">0</div>
+                <div class="kpi-meta tabular" id="stat-area-meta">0 of 0 filtered rows</div>
+                <div class="stat-bar"><div id="stat-area-bar" class="stat-bar-fill ops-bar-indigo" style="width:0%;"></div></div>
+                <ul class="kpi-breakdown-list" id="stat-area-list"></ul>
               </div>
-              <div class="card kpi-card kpi-static">
-                <div class="kpi-label"><span id="stat-sla-pct">SLA Compliance (0%)</span></div>
-                <div class="kpi-value tabular status-ontime" id="stat-ontime-val">0</div>
-                <div class="kpi-meta tabular status-overdue" id="stat-overdue-meta">0 overdue</div>
-                <div class="stat-bar" style="background: rgba(225, 29, 72, 0.2);"><div id="stat-sla-bar" class="stat-bar-fill" style="width:0%; background: var(--emerald);"></div></div>
+              <div class="card kpi-card ops-stat-card" data-accent="emerald">
+                <div class="kpi-card-head">
+                  <div class="ops-card-label">
+                    <span class="ops-card-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                    </span>
+                    <span class="kpi-card-title">Status</span>
+                  </div>
+                  <span class="kpi-distinct-badge tabular" id="stat-status-distinct">0 distinct</span>
+                </div>
+                <div class="kpi-value tabular" id="stat-status-val">0</div>
+                <div class="kpi-meta tabular" id="stat-status-meta">0 of 0 filtered rows</div>
+                <div class="stat-bar"><div id="stat-status-bar" class="stat-bar-fill ops-bar-emerald" style="width:0%;"></div></div>
+                <ul class="kpi-breakdown-list" id="stat-status-list"></ul>
               </div>
-              <div class="card kpi-card kpi-static">
-                <div class="kpi-label"><span>Avg Elapsed &amp; Request Age</span></div>
-                <div class="kpi-value tabular" id="stat-elapsed-val">0d</div>
-                <div class="kpi-meta tabular" id="stat-age-meta">Avg request age: 0d</div>
+              <div class="card kpi-card ops-stat-card" data-accent="amber">
+                <div class="kpi-card-head">
+                  <div class="ops-card-label">
+                    <span class="ops-card-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                    </span>
+                    <span class="kpi-card-title">Main Work Center</span>
+                  </div>
+                  <span class="kpi-distinct-badge tabular" id="stat-wc-distinct">0 distinct</span>
+                </div>
+                <div class="kpi-value tabular" id="stat-wc-val">0</div>
+                <div class="kpi-meta tabular" id="stat-wc-meta">0 of 0 filtered rows</div>
+                <div class="stat-bar"><div id="stat-wc-bar" class="stat-bar-fill ops-bar-amber" style="width:0%;"></div></div>
+                <ul class="kpi-breakdown-list" id="stat-wc-list"></ul>
               </div>
             </div>
 
@@ -395,6 +433,69 @@
               </div>
             </div>
 
+            <!-- Chart & Grid Date Filter Bar (Presets + Custom Date / Month / Year) -->
+            <div class="card chart-date-filter-card no-print" id="chart-date-filter-bar">
+              <div class="chart-filter-row">
+                <div class="chart-filter-heading">
+                  <strong>Chart &amp; Excel Date Filter</strong>
+                  <span id="chart-date-scope-badge" class="chart-date-scope-badge">All Years</span>
+                </div>
+                <div id="chart-preset-tabs" class="range-tabs">
+                  <button type="button" class="range-btn" data-chart-preset="yesterday">Yesterday</button>
+                  <button type="button" class="range-btn" data-chart-preset="lastWeek">Last Week</button>
+                  <button type="button" class="range-btn" data-chart-preset="lastMonth">Last Month</button>
+                  <button type="button" class="range-btn" data-chart-preset="lastYear">Last Year</button>
+                  <button type="button" class="range-btn active" data-chart-preset="all">All Years</button>
+                </div>
+              </div>
+              <div class="chart-custom-filter-row">
+                <span class="chart-custom-label">Custom Range:</span>
+                <label class="chart-date-field" for="chart-custom-date-from">
+                  <span>From Date</span>
+                  <span class="chart-date-input-wrap">
+                    <input type="date" id="chart-custom-date-from" class="form-input chart-date-input" />
+                    <button type="button" class="chart-date-cal-btn" data-cal-target="chart-custom-date-from" aria-label="Open From Date calendar" title="Open calendar">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                    </button>
+                  </span>
+                </label>
+                <label class="chart-date-field" for="chart-custom-date-to">
+                  <span>To Date</span>
+                  <span class="chart-date-input-wrap">
+                    <input type="date" id="chart-custom-date-to" class="form-input chart-date-input" />
+                    <button type="button" class="chart-date-cal-btn" data-cal-target="chart-custom-date-to" aria-label="Open To Date calendar" title="Open calendar">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                    </button>
+                  </span>
+                </label>
+                <label class="chart-date-field" for="chart-custom-month">
+                  <span>Month</span>
+                  <select id="chart-custom-month" class="form-input chart-date-select">
+                    <option value="">All Months</option>
+                    <option value="01">January</option>
+                    <option value="02">February</option>
+                    <option value="03">March</option>
+                    <option value="04">April</option>
+                    <option value="05">May</option>
+                    <option value="06">June</option>
+                    <option value="07">July</option>
+                    <option value="08">August</option>
+                    <option value="09">September</option>
+                    <option value="10">October</option>
+                    <option value="11">November</option>
+                    <option value="12">December</option>
+                  </select>
+                </label>
+                <label class="chart-date-field" for="chart-custom-year">
+                  <span>Year</span>
+                  <select id="chart-custom-year" class="form-input chart-date-select">
+                    <option value="">All Years</option>
+                  </select>
+                </label>
+                <button type="button" id="btn-reset-chart-date" class="btn-sm" hidden>Reset Dates</button>
+              </div>
+            </div>
+
             <!-- 5 Spacious Workspace Charts (Roboto, Airy Spacing) -->
             <div class="charts-grid workspace-charts-grid">
               <div class="card chart-card">
@@ -411,8 +512,8 @@
                     <div id="line-range-tabs" class="range-tabs no-print">
                       <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
                       <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
-                      <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
-                      <button type="button" class="range-btn" data-range="all">All Dates</button>
+                      <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
+                      <button type="button" class="range-btn active" data-range="all">All Dates</button>
                     </div>
                   </div>
                 </div>
@@ -446,10 +547,10 @@
                     </select>
                     <div id="weekly-range-tabs" class="range-tabs no-print">
                       <button type="button" class="range-btn" data-range="lastWeek">Last Week</button>
-                      <button type="button" class="range-btn active" data-range="lastMonth">Last Month</button>
+                      <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
                       <button type="button" class="range-btn" data-range="threeMonths">3 Months</button>
                       <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
-                      <button type="button" class="range-btn" data-range="all">All Dates</button>
+                      <button type="button" class="range-btn active" data-range="all">All Dates</button>
                     </div>
                   </div>
                 </div>
@@ -467,8 +568,8 @@
                   <div id="sla-range-tabs" class="range-tabs no-print">
                     <button type="button" class="range-btn" data-range="lastMonth">Last Month</button>
                     <button type="button" class="range-btn" data-range="sixMonths">6 Months</button>
-                    <button type="button" class="range-btn active" data-range="fullYear">Full Year</button>
-                    <button type="button" class="range-btn" data-range="all">All Dates</button>
+                    <button type="button" class="range-btn" data-range="fullYear">Full Year</button>
+                    <button type="button" class="range-btn active" data-range="all">All Dates</button>
                   </div>
                 </div>
                 <div class="chart-canvas-wrap">

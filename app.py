@@ -224,9 +224,15 @@ def is_same_origin() -> bool:
     if not origin:
         return False
     parsed = urlparse(origin)
-    req_scheme = (request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or request.scheme).lower()
+    xf_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
     req_host = (request.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or request.host).lower()
-    return parsed.netloc.lower() == req_host and parsed.scheme.lower() == req_scheme
+    if parsed.netloc.lower() != req_host:
+        return False
+    if xf_proto:
+        return parsed.scheme.lower() == xf_proto
+    if parsed.scheme.lower() == (request.scheme or "http").lower():
+        return True
+    return site == "same-origin" and parsed.scheme.lower() in ("https", "http")
 
 
 def current_user() -> str | None:
@@ -1025,6 +1031,11 @@ def parse_flexible_date(val):
     s = str(val).strip()
     if not s or s == "00000000":
         return None
+    if re.fullmatch(r"\d{5}(?:\.\d+)?", s):
+        serial = float(s)
+        if 20000 < serial < 80000:
+            dt = (datetime(1899, 12, 30) + timedelta(days=int(serial))).date()
+            return dt if 1990 <= dt.year <= 2100 else None
     if re.match(r"^\d{8}$", s):
         try:
             dt = datetime.strptime(s, "%Y%m%d").date()
@@ -1093,14 +1104,21 @@ def find_col_key(columns: list, patterns: list[str]):
 
 def resolve_keys(columns: list) -> dict:
     return {
-        "workcenter": find_col_key(columns, [r"^main\s*workctr$", r"work\s*ctr", r"dept|department|category|group"]),
+        "location": find_col_key(columns, [
+            r"^location$",
+            r"^loc\.?$",
+            r"functional\s*loc|func\.?\s*loc|maint\.?\s*loc|location",
+            r"^plant$",
+            r"\b(plant|site|branch|building|facility|station|campus|warehouse|depot|city|address)\b",
+        ]),
+        "workcenter": find_col_key(columns, [r"^main\s*workctr$", r"^main\s*work\s*center$", r"work\s*ctr|work\s*center", r"dept|department|category|group"]),
         "priority": find_col_key(columns, [r"^priority$", r"priorit"]),
         "sla_status": find_col_key(columns, [r"^sla\s*status$", r"sla\s*adherence", r"^sla$"]),
-        "status2": find_col_key(columns, [r"^status\s*2$", r"^status$", r"^user\s*status$"]),
+        "status2": find_col_key(columns, [r"^status\s*2$", r"^status$", r"^user\s*status$", r"^system\s*status$", r"status"]),
         "ageing": find_col_key(columns, [r"^ageing$", r"^aging$"]),
         "planner": find_col_key(columns, [r"^planner\s*group$", r"planner"]),
         "coding": find_col_key(columns, [r"^coding\s*code\s*txt$", r"coding", r"^notifictn\s*type$"]),
-        "area": find_col_key(columns, [r"^area$", r"region|site"]),
+        "area": find_col_key(columns, [r"^area$", r"\barea\b|region|zone|sector|territory"]),
         "elapsed": find_col_key(columns, [r"^elapsed\s*to\s*closure$", r"elapsed", r"lead\s*time"]),
         "request_age": find_col_key(columns, [r"^request\s*age$", r"^prf\s*age$"]),
         "notif_date": find_col_key(columns, [r"^notif\.?\s*date$", r"^notification\s*date$", r"created\s*(on|date|at)|date\s*created", r"^(report|order|posting|request|start|trans(action)?|entry|log|opened)\s*date$", r"^created$", r"^date$"]),
@@ -1114,12 +1132,40 @@ def resolve_keys(columns: list) -> dict:
     }
 
 
+NON_DATE_TOKENS = {"", "0", "00000000", "-", "—", "--", "na", "n/a", "null", "none"}
+
+_MONTH_NUM_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_MONTH_ABBR_ARR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def parse_month_num(val):
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    n = to_num(val)
+    if n is not None and n == int(n) and 1 <= int(n) <= 12:
+        return int(n)
+    s = str(val).strip().lower()
+    if not s:
+        return None
+    if s in _MONTH_NUM_MAP:
+        return _MONTH_NUM_MAP[s]
+    m = re.match(r"^([a-z]{3,9})", s)
+    if m and m.group(1) in _MONTH_NUM_MAP:
+        return _MONTH_NUM_MAP[m.group(1)]
+    return None
+
+
 def classify_outcome(row_cells: dict, keys: dict) -> tuple[bool, bool, bool]:
     st = str(row_cells.get(keys["status2"]) or "").strip().lower() if keys["status2"] else ""
     sla = str(row_cells.get(keys["sla_status"]) or "").strip().lower() if keys["sla_status"] else ""
-    is_closed = ("closed" in st or "comp" in st or "done" in st or "clsd" in st or "teco" in st) or bool(
-        keys["completn_date"] and row_cells.get(keys["completn_date"])
-    )
+    raw_comp = str(row_cells.get(keys["completn_date"]) or "").strip().lower() if keys["completn_date"] else ""
+    has_comp = bool(keys["completn_date"] and raw_comp not in NON_DATE_TOKENS)
+    is_closed = ("closed" in st or "comp" in st or "done" in st or "clsd" in st or "teco" in st) or has_comp
     is_zero_pct = bool(re.match(r"^0(\.0+)?%$", sla))
     is_overdue = (
         is_zero_pct
@@ -1324,6 +1370,30 @@ def build_pivot(
     }
 
 
+NON_RECORD_DATE_COL_RE = re.compile(r"\b(date\s*today|today|due\s*date|sla\s*due|required\s*end|run\s*date|print\s*date)\b", re.I)
+
+
+def extract_row_date(cells: dict, keys: dict, columns: list | None = None):
+    dt = parse_flexible_date(cells.get(keys["notif_date"])) if keys.get("notif_date") else None
+    if not dt and keys.get("completn_date"):
+        dt = parse_flexible_date(cells.get(keys["completn_date"]))
+    if not dt and keys.get("year") and keys.get("month"):
+        yv = to_num(cells.get(keys["year"]))
+        mv = parse_month_num(cells.get(keys["month"]))
+        if yv and mv and 1990 <= int(yv) <= 2100:
+            try:
+                dt = datetime(int(yv), mv, 1).date()
+            except ValueError:
+                dt = None
+    if not dt and columns:
+        for col in columns:
+            if col.get("isDate") and not NON_RECORD_DATE_COL_RE.search(col.get("label") or ""):
+                dt = parse_flexible_date(cells.get(col["key"]))
+                if dt:
+                    break
+    return dt
+
+
 def extract_row_year(cells: dict, keys: dict, columns: list | None = None):
     if keys.get("notif_date"):
         dt = parse_flexible_date(cells.get(keys["notif_date"]))
@@ -1339,11 +1409,196 @@ def extract_row_year(cells: dict, keys: dict, columns: list | None = None):
             return raw_y[:4]
     if columns:
         for col in columns:
-            if col.get("isDate"):
+            if col.get("isDate") and not NON_RECORD_DATE_COL_RE.search(col.get("label") or ""):
                 dt = parse_flexible_date(cells.get(col["key"]))
                 if dt:
                     return str(dt.year)
     return None
+
+
+def _parse_valid_iso_ymd(raw: str) -> str:
+    s = (raw or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return s
+    except ValueError:
+        return ""
+
+
+def resolve_chart_date_filter(args) -> dict:
+    preset_raw = (args.get("chartPreset") or "all").strip()
+    preset = preset_raw if preset_raw in ("all", "yesterday", "lastWeek", "lastMonth", "lastYear", "custom") else "all"
+    ref_raw = (args.get("refDate") or "").strip()
+    base_date = datetime.now(timezone.utc).date()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ref_raw):
+        try:
+            base_date = datetime.strptime(ref_raw, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+
+    exact_iso = ""
+    date_from = ""
+    date_to = ""
+    month_num = None
+    year_str = ""
+    summary_label = ""
+
+    date_from_raw = _parse_valid_iso_ymd(args.get("dateFrom") or "")
+    date_to_raw = _parse_valid_iso_ymd(args.get("dateTo") or "")
+    custom_date_raw = _parse_valid_iso_ymd(args.get("customDate") or "")
+    custom_month_raw = (args.get("customMonth") or "").strip()
+    custom_year_raw = (args.get("customYear") or "").strip()
+
+    if preset == "yesterday":
+        yest = base_date - timedelta(days=1)
+        exact_iso = yest.strftime("%Y-%m-%d")
+        date_from = exact_iso
+        date_to = exact_iso
+        summary_label = f"Date=Yesterday ({exact_iso})"
+    elif preset == "lastWeek":
+        wk_start = base_date - timedelta(days=7)
+        wk_end = base_date - timedelta(days=1)
+        date_from = wk_start.strftime("%Y-%m-%d")
+        date_to = wk_end.strftime("%Y-%m-%d")
+        summary_label = f"Date=Last Week ({date_from} to {date_to})"
+    elif preset == "lastMonth":
+        if base_date.month == 1:
+            lm_year, lm_mo = base_date.year - 1, 12
+        else:
+            lm_year, lm_mo = base_date.year, base_date.month - 1
+        month_num = lm_mo
+        year_str = str(lm_year)
+        summary_label = f"Date=Last Month ({_MONTH_ABBR_ARR[month_num - 1]} {year_str})"
+    elif preset == "lastYear":
+        year_str = str(base_date.year - 1)
+        summary_label = f"Date=Last Year ({year_str})"
+    else:
+        date_from = date_from_raw or custom_date_raw or ""
+        date_to = date_to_raw or ("" if date_from_raw else custom_date_raw) or ""
+        if date_from and date_to and date_from > date_to:
+            date_from, date_to = date_to, date_from
+        if date_from and date_to:
+            if date_from == date_to:
+                exact_iso = date_from
+                summary_label = f"Date={date_from}"
+            else:
+                summary_label = f"Date={date_from} to {date_to}"
+        elif date_from:
+            summary_label = f"Date>={date_from}"
+        elif date_to:
+            summary_label = f"Date<={date_to}"
+        else:
+            parsed_mo = parse_month_num(custom_month_raw)
+            if parsed_mo:
+                month_num = parsed_mo
+            if re.fullmatch(r"(19|20)\d{2}", custom_year_raw):
+                year_str = custom_year_raw
+            if month_num and year_str:
+                summary_label = f"Date={_MONTH_ABBR_ARR[month_num - 1]} {year_str}"
+            elif month_num:
+                summary_label = f"Month={_MONTH_ABBR_ARR[month_num - 1]}"
+            elif year_str:
+                summary_label = f"Year={year_str}"
+
+    return {
+        "active": bool(exact_iso or date_from or date_to or month_num or year_str),
+        "exact_iso": exact_iso,
+        "date_from": date_from,
+        "date_to": date_to,
+        "month_num": month_num,
+        "year_str": year_str,
+        "summary_label": summary_label,
+    }
+
+
+def row_matches_chart_date(cells: dict, keys: dict, columns: list, date_spec: dict) -> bool:
+    if not date_spec or not date_spec.get("active"):
+        return True
+    dt = extract_row_date(cells, keys, columns)
+    if date_spec.get("date_from") or date_spec.get("date_to"):
+        if not dt:
+            return False
+        iso = dt.strftime("%Y-%m-%d")
+        if date_spec.get("date_from") and iso < date_spec["date_from"]:
+            return False
+        if date_spec.get("date_to") and iso > date_spec["date_to"]:
+            return False
+        return True
+    if date_spec["exact_iso"]:
+        return bool(dt and dt.strftime("%Y-%m-%d") == date_spec["exact_iso"])
+    if date_spec["year_str"]:
+        ry = str(dt.year) if dt else extract_row_year(cells, keys, columns)
+        if ry != date_spec["year_str"]:
+            return False
+    if date_spec["month_num"]:
+        rm = dt.month if dt else (parse_month_num(cells.get(keys["month"])) if keys.get("month") else None)
+        if rm != date_spec["month_num"]:
+            return False
+    return True
+
+
+def _aggregate_bar_entries(bar_map: dict, max_bars: int = 15) -> list:
+    ordered = sorted(bar_map.items(), key=lambda x: (-x[1]["total"], x[0]))
+    keep = ordered[: max_bars - 1] if len(ordered) > max_bars else ordered
+    out = []
+    for k, v in keep:
+        denom = v["onTime"] + v["overdue"]
+        out.append({"name": k, **v, "compliancePct": round((v["onTime"] / denom) * 100, 1) if denom else 0.0})
+    if len(ordered) > max_bars:
+        rest = ordered[max_bars - 1 :]
+        agg = {"total": 0, "onTime": 0, "overdue": 0, "other": 0}
+        for _, v in rest:
+            agg["total"] += v["total"]
+            agg["onTime"] += v["onTime"]
+            agg["overdue"] += v["overdue"]
+            agg["other"] += v["other"]
+        denom = agg["onTime"] + agg["overdue"]
+        out.append({
+            "name": f"Other ({len(rest)})",
+            **agg,
+            "compliancePct": round((agg["onTime"] / denom) * 100, 1) if denom else 0.0,
+        })
+    return out
+
+
+def _summarize_dimension_stat(rows: list, col_key: str | None, fallback_label: str, columns: list) -> dict:
+    col_meta = next((c for c in columns if c["key"] == col_key), None) if col_key else None
+    label = col_meta["label"] if col_meta else fallback_label
+    if not col_key:
+        return {
+            "found": False,
+            "columnLabel": label,
+            "totalRows": len(rows),
+            "populatedCount": 0,
+            "blankCount": len(rows),
+            "distinctCount": 0,
+            "breakdown": [],
+        }
+    counts: dict = defaultdict(int)
+    populated = 0
+    blank = 0
+    for r in rows:
+        txt = cell_text(r["cells"].get(col_key))
+        if not txt:
+            blank += 1
+        else:
+            populated += 1
+            counts[txt] += 1
+    breakdown = [
+        {"name": name, "count": cnt, "pct": round((cnt / len(rows)) * 100, 1) if rows else 0.0}
+        for name, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:8]
+    ]
+    return {
+        "found": True,
+        "columnLabel": label,
+        "totalRows": len(rows),
+        "populatedCount": populated,
+        "blankCount": blank,
+        "distinctCount": len(counts),
+        "breakdown": breakdown,
+    }
 
 
 def compute_analytics_from_data(
@@ -1376,6 +1631,7 @@ def compute_analytics_from_data(
     el_sum, el_cnt = 0.0, 0
     open_age_sum, open_age_cnt = 0.0, 0
     all_valid_age_sum, all_valid_age_cnt = 0.0, 0
+    rows_without_date = 0
 
     daily = {}
     monthly = {}
@@ -1449,16 +1705,10 @@ def compute_analytics_from_data(
             else:
                 company_bars[comp_name]["other"] += 1
 
-        dt = parse_flexible_date(cells.get(keys["notif_date"])) if keys["notif_date"] else None
-        if not dt and keys["completn_date"]:
-            dt = parse_flexible_date(cells.get(keys["completn_date"]))
-        if not dt and keys["year"] and keys["month"]:
-            yv = to_num(cells.get(keys["year"]))
-            mv = to_num(cells.get(keys["month"]))
-            if yv and mv and 1900 <= int(yv) <= 2100 and 1 <= int(mv) <= 12:
-                dt = datetime(int(yv), int(mv), 1).date()
-
-        if dt:
+        dt = extract_row_date(cells, keys, columns)
+        if not dt:
+            rows_without_date += 1
+        else:
             multi_yr = len(available_years) > 1 and is_all_years
             d_key = dt.strftime("%Y-%m-%d")
             d_label = dt.strftime("%b %d, '%y") if multi_yr else dt.strftime("%b %d")
@@ -1530,27 +1780,8 @@ def compute_analytics_from_data(
         return out
 
     sla_denom = on_time_cnt + overdue_cnt
-    wc_bars_list = []
-    for k, v in sorted(wc_bars.items(), key=lambda x: x[1]["total"], reverse=True)[:12]:
-        denom = v["onTime"] + v["overdue"]
-        wc_bars_list.append(
-            {
-                "name": k,
-                **v,
-                "compliancePct": round((v["onTime"] / denom) * 100, 1) if denom else 0.0,
-            }
-        )
-
-    company_bars_list = []
-    for k, v in sorted(company_bars.items(), key=lambda x: x[1]["total"], reverse=True)[:12]:
-        denom = v["onTime"] + v["overdue"]
-        company_bars_list.append(
-            {
-                "name": k,
-                **v,
-                "compliancePct": round((v["onTime"] / denom) * 100, 1) if denom else 0.0,
-            }
-        )
+    wc_bars_list = _aggregate_bar_entries(wc_bars, 15)
+    company_bars_list = _aggregate_bar_entries(company_bars, 15)
     comp_col_label = next((c["label"] for c in columns if c["key"] == comp_key), "Company / Entity")
 
     open_cnt = len(rows) - closed_cnt
@@ -1564,9 +1795,17 @@ def compute_analytics_from_data(
         )
     )
 
+    header_stats = {
+        "location": _summarize_dimension_stat(rows, keys.get("location"), "Location", columns),
+        "area": _summarize_dimension_stat(rows, keys.get("area"), "Area", columns),
+        "status": _summarize_dimension_stat(rows, keys.get("status2"), "Status", columns),
+        "mainWorkCenter": _summarize_dimension_stat(rows, keys.get("workcenter"), "Main Work Center", columns),
+    }
+
     return {
         "totalRows": total_workbook_rows if total_workbook_rows is not None else len(all_rows),
         "filteredRows": len(rows),
+        "rowsWithoutDateCount": rows_without_date,
         "closedCount": closed_cnt,
         "openCount": open_cnt,
         "overdueCount": overdue_cnt,
@@ -1575,6 +1814,7 @@ def compute_analytics_from_data(
         "avgElapsedDays": round(el_sum / el_cnt, 1) if el_cnt else 0.0,
         "avgRequestAge": computed_avg_age,
         "availableYears": available_years,
+        "headerStats": header_stats,
         "dailySeries": finalize_series(daily),
         "monthlySeries": finalize_series(monthly),
         "weeklySeries": finalize_series(weekly),
@@ -1686,6 +1926,7 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
     sla = (args.get("sla") or "ALL").strip()
     created_by = (args.get("created_by") or "ALL").strip()
     year_val = (args.get("year") or "ALL").strip()
+    chart_date_spec = resolve_chart_date_filter(args)
 
     parts = []
     if area != "ALL":
@@ -1702,6 +1943,8 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
         parts.append(f"CreatedBy={created_by}")
     if year_val and year_val.upper() != "ALL":
         parts.append(f"Year={year_val}")
+    if chart_date_spec["active"] and chart_date_spec["summary_label"]:
+        parts.append(chart_date_spec["summary_label"])
     for fkey, fvals in col_filters.items():
         shown = ", ".join(sorted(("(Blanks)" if v == BLANK_TOKEN else v) for v in fvals)[:4])
         more = f" +{len(fvals) - 4}" if len(fvals) > 4 else ""
@@ -1744,6 +1987,8 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
                 elif keys["status2"] and str(cells.get(keys["status2"]) or "").lower() != status2.lower():
                     continue
             if year_val and year_val.upper() != "ALL" and extract_row_year(cells, keys, columns) != year_val:
+                continue
+            if chart_date_spec["active"] and not row_matches_chart_date(cells, keys, columns, chart_date_spec):
                 continue
             if col_filters and not row_matches_col_filters(cells, col_filters):
                 continue
@@ -3450,11 +3695,17 @@ def _sanitize_filter_state_payload(raw_state) -> dict:
     return {
         "filters": clean_filters,
         "sort": clean_sort,
-        "group": str(raw_state.get("group") or "all")[:80],
+        "group": "all",
         "scope": str(raw_state.get("scope") or "ALL")[:120],
         "exact": bool(raw_state.get("exact", False)),
         "q": str(raw_state.get("q") or "")[:200],
         "year": str(raw_state.get("year") or "ALL")[:16],
+        "chartPreset": str(raw_state.get("chartPreset") or "all")[:20],
+        "dateFrom": str(raw_state.get("dateFrom") or "")[:16],
+        "dateTo": str(raw_state.get("dateTo") or "")[:16],
+        "customDate": str(raw_state.get("customDate") or "")[:16],
+        "customMonth": str(raw_state.get("customMonth") or "")[:16],
+        "customYear": str(raw_state.get("customYear") or "")[:16],
         "visibleCols": clean_visible_cols,
     }
 
@@ -3608,6 +3859,8 @@ def api_export_excel(batch_id: int):
         all_rows = deserialize_rows(rec)
         rows, filter_summary = apply_filters_and_sort(columns, all_rows, request.args)
         export_cols = _resolve_export_columns(columns, request.args)
+        analytics = compute_analytics_from_data(columns, rows, year_filter="ALL", total_workbook_rows=len(all_rows), all_rows_for_years=all_rows)
+        hs = analytics.get("headerStats") or {}
 
         wb = Workbook(write_only=True)
         ws_raw = wb.create_sheet("Grid View")
@@ -3616,12 +3869,48 @@ def api_export_excel(batch_id: int):
         for r in rows:
             ws_raw.append(sanitize_excel_row([r["cells"].get(k) for k in col_keys]))
 
+        ws_sum = wb.create_sheet("Cards & Charts Summary")
+        ws_sum.append(["LedgerGrid Operations — Filtered Report Summary"])
+        ws_sum.append(["Workbook", rec["file_name"], "Sheet", rec["sheet_name"]])
+        ws_sum.append(["Filter Scope", filter_summary or "All Records (No Active Filter)", "Matching Rows", len(rows), "Total Workbook Rows", len(all_rows)])
+        ws_sum.append([])
+        ws_sum.append(["4 HEADER STAT CARDS (FILTERED DATA ONLY)"])
+        ws_sum.append(["Card", "Matched Rows", "Populated", "Distinct Values", "Top Breakdown (Filtered Count & Share)"])
+        for title, st in (("Location", hs.get("location")), ("Area", hs.get("area")), ("Status", hs.get("status")), ("Main Work Center", hs.get("mainWorkCenter"))):
+            if st and st.get("found"):
+                b_str = " | ".join(f"{b['name']}: {b['count']} ({b['pct']}%)" for b in st.get("breakdown", [])) or "No populated values"
+                ws_sum.append([title, st.get("totalRows", len(rows)), st.get("populatedCount", 0), st.get("distinctCount", 0), b_str])
+            else:
+                ws_sum.append([title, len(rows), 0, 0, "Column not found in workbook"])
+        ws_sum.append([])
+        ws_sum.append(["CHART 1 & 4 — PERIOD TREND (MONTHLY / DAILY)"])
+        ws_sum.append(["Period", "Intake", "Closed", "On Time", "Overdue", "SLA %"])
+        trend = analytics["dailySeries"] if (len(analytics["monthlySeries"]) <= 1 and analytics["dailySeries"]) else analytics["monthlySeries"]
+        for s in trend:
+            ws_sum.append([s["label"], s["total"], s["closed"], s["onTime"], s["overdue"], f"{s['slaCompliancePct']}%"])
+        ws_sum.append([])
+        ws_sum.append(["CHART 2 — WORK CENTER SLA SPLIT"])
+        ws_sum.append(["Main Work Center", "Total", "On Time", "Overdue", "Open / Other", "SLA %"])
+        for w in analytics["workCenterBars"]:
+            ws_sum.append([w["name"], w["total"], w["onTime"], w["overdue"], w["other"], f"{w['compliancePct']}%"])
+        ws_sum.append([])
+        ws_sum.append(["CHART 3 — WEEKLY / DAILY OPERATIONS VOLUME"])
+        ws_sum.append(["Period", "Total Intake", "Closed", "Overdue"])
+        vol_trend = analytics["dailySeries"] if (len(analytics["monthlySeries"]) <= 1 and analytics["dailySeries"]) else analytics["weeklySeries"]
+        for s in vol_trend:
+            ws_sum.append([s["label"], s["total"], s["closed"], s["overdue"]])
+        ws_sum.append([])
+        ws_sum.append(["CHART 5 — COMPANY / BREAKDOWN"])
+        ws_sum.append([analytics.get("companyColumnLabel") or "Breakdown", "Total", "On Time", "Overdue", "Open / Other", "SLA %"])
+        for c_item in analytics["companyBreakdown"]:
+            ws_sum.append([c_item["name"], c_item["total"], c_item["onTime"], c_item["overdue"], c_item["other"], f"{c_item['compliancePct']}%"])
+
         output = io.BytesIO()
         wb.save(output)
         output.seek(0)
         base_name = os.path.splitext(rec["file_name"])[0]
         is_subset = bool(filter_summary) or len(export_cols) < len(columns)
-        suffix = "Filtered_Grid" if is_subset else "Grid_Export"
+        suffix = "Filtered_Report" if is_subset else "Full_Report"
         return send_file(
             output,
             as_attachment=True,
@@ -3632,7 +3921,7 @@ def api_export_excel(batch_id: int):
         return jsonify({"error": f"Failed to export Excel report: {exc}"}), 500
 
 
-@app.route("/api/batches/<int:batch_id>/export/pdf", methods=["GET"])
+@app.route("/api/batches/<int:batch_id>/export/pdf", methods=["GET", "POST"])
 def api_export_pdf(batch_id: int):
     init_db()
     with get_db() as conn:
@@ -3647,7 +3936,8 @@ def api_export_pdf(batch_id: int):
     all_rows = deserialize_rows(rec)
     rows, filter_summary = apply_filters_and_sort(columns, all_rows, request.args)
     export_cols = _resolve_export_columns(columns, request.args)
-    analytics = compute_analytics_from_data(columns, rows, year_filter="ALL")
+    analytics = compute_analytics_from_data(columns, rows, year_filter="ALL", total_workbook_rows=len(all_rows), all_rows_for_years=all_rows)
+    hs = analytics.get("headerStats") or {}
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24)
@@ -3656,26 +3946,20 @@ def api_export_pdf(batch_id: int):
     elements = [
         Paragraph(f"<b>LedgerGrid Operations Report — {html.escape(str(rec['file_name']))}</b>", styles["Title"]),
         Paragraph(
-            html.escape(f"Sheet: {rec['sheet_name']} | {scope_line} | Exported Rows: {len(rows):,} | Visible Columns: {len(export_cols)} of {len(columns)}"),
+            html.escape(f"Sheet: {rec['sheet_name']} | {scope_line} | Filtered Rows: {len(rows):,} | Visible Columns: {len(export_cols)} of {len(columns)}"),
             styles["Normal"],
         ),
         Spacer(1, 10),
     ]
 
-    kpi_table = Table(
-        [
-            ["Exported Rows", "Closed", "Open Backlog", "On Time SLA", "Overdue SLA", "SLA Compliance", "Avg Elapsed"],
-            [
-                f"{analytics['totalRows']:,}",
-                f"{analytics['closedCount']:,}",
-                f"{analytics['openCount']:,}",
-                f"{analytics['onTimeCount']:,}",
-                f"{analytics['overdueCount']:,}",
-                f"{analytics['slaCompliancePct']}%",
-                f"{analytics['avgElapsedDays']} d",
-            ],
-        ]
-    )
+    card_rows = [["Header Stat Card", "Filtered Rows", "Populated", "Distinct", "Breakdown (Filtered Data Only)"]]
+    for title, st in (("Location", hs.get("location")), ("Area", hs.get("area")), ("Status", hs.get("status")), ("Main Work Center", hs.get("mainWorkCenter"))):
+        if st and st.get("found"):
+            b_str = " | ".join(f"{b['name']}: {b['count']} ({b['pct']}%)" for b in st.get("breakdown", [])[:5]) or "No populated values"
+            card_rows.append([title, f"{len(rows):,}", f"{st.get('populatedCount', 0):,}", f"{st.get('distinctCount', 0):,}", textwrap.fill(b_str, 55)])
+        else:
+            card_rows.append([title, f"{len(rows):,}", "0", "0", "Column not detected in sheet"])
+    kpi_table = Table(card_rows)
     kpi_table.setStyle(
         TableStyle(
             [
@@ -3683,16 +3967,27 @@ def api_export_pdf(batch_id: int):
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D4D4D8")),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("ALIGN", (1, 1), (3, -1), "CENTER"),
                 ("PADDING", (0, 0), (-1, -1), 5),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
             ]
         )
     )
     elements.append(kpi_table)
-    elements.append(Spacer(1, 12))
+    elements.append(Spacer(1, 10))
 
-    # Export exact visible grid columns & filtered/sorted rows (chunked into 8-column bands)
-    band_size = 8
+    wc_rows = [["Main Work Center", "Total", "On Time", "Overdue", "Open / Other", "SLA %"]]
+    for w in analytics["workCenterBars"][:10]:
+        wc_rows.append([w["name"], str(w["total"]), str(w["onTime"]), str(w["overdue"]), str(w["other"]), f"{w['compliancePct']}%"])
+    if len(wc_rows) > 1:
+        elements.append(Paragraph("<b>Filtered Chart Data — Main Work Center SLA Split</b>", styles["Heading3"]))
+        wc_tbl = Table(wc_rows)
+        wc_tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#18181B")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D4D4D8")), ("FONTSIZE", (0, 0), (-1, -1), 7.5), ("PADDING", (0, 0), (-1, -1), 4)]))
+        elements.append(wc_tbl)
+        elements.append(Spacer(1, 10))
+
+    # Export exact visible grid columns & filtered/sorted rows (chunked into up to 10-column bands)
+    band_size = 10 if len(export_cols) > 8 else max(1, len(export_cols))
     total_cols = len(export_cols)
     row_chunk_size = 350
     for band_idx in range(0, max(1, total_cols), band_size):
@@ -3743,7 +4038,7 @@ def api_export_pdf(batch_id: int):
     buffer.seek(0)
     base_name = os.path.splitext(rec["file_name"])[0]
     is_subset = bool(filter_summary) or len(export_cols) < len(columns)
-    suffix = "Filtered_Grid" if is_subset else "Grid_Export"
+    suffix = "Filtered_Report" if is_subset else "Full_Report"
     return send_file(buffer, as_attachment=True, download_name=f"{base_name}_{suffix}.pdf", mimetype="application/pdf")
 
 

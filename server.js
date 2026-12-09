@@ -436,10 +436,13 @@ function isSameOrigin(req) {
   const origin = req.headers.origin || req.headers.referer;
   if (!origin) return false;
   const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
-  const expectedProto = String(req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   try {
     const parsed = new URL(origin);
-    return parsed.host.toLowerCase() === expectedHost && parsed.protocol === `${expectedProto}:`;
+    if (parsed.host.toLowerCase() !== expectedHost) return false;
+    if (xfProto) return parsed.protocol === `${xfProto}:`;
+    const reqProto = req.secure ? 'https:' : 'http:';
+    return parsed.protocol === reqProto || (site === 'same-origin' && (parsed.protocol === 'https:' || parsed.protocol === 'http:'));
   } catch {
     return false;
   }
@@ -1094,14 +1097,21 @@ function findColKey(columns, patterns) {
 
 function resolveKeys(columns) {
   return {
-    workcenter: findColKey(columns, [/^main\s*workctr$/, /work\s*ctr/, /dept|department|category|group/]),
+    location: findColKey(columns, [
+      /^location$/,
+      /^loc\.?$/,
+      /functional\s*loc|func\.?\s*loc|maint\.?\s*loc|location/,
+      /^plant$/,
+      /\b(plant|site|branch|building|facility|station|campus|warehouse|depot|city|address)\b/,
+    ]),
+    workcenter: findColKey(columns, [/^main\s*workctr$/, /^main\s*work\s*center$/, /work\s*ctr|work\s*center/, /dept|department|category|group/]),
     priority: findColKey(columns, [/^priority$/, /priorit/]),
     sla_status: findColKey(columns, [/^sla\s*status$/, /sla\s*adherence/, /^sla$/]),
-    status2: findColKey(columns, [/^status\s*2$/, /^status$/, /^user\s*status$/]),
+    status2: findColKey(columns, [/^status\s*2$/, /^status$/, /^user\s*status$/, /^system\s*status$/, /status/]),
     ageing: findColKey(columns, [/^ageing$/, /^aging$/]),
     planner: findColKey(columns, [/^planner\s*group$/, /planner/]),
     coding: findColKey(columns, [/^coding\s*code\s*txt$/, /coding/, /^notifictn\s*type$/]),
-    area: findColKey(columns, [/^area$/, /region|site/]),
+    area: findColKey(columns, [/^area$/, /\barea\b|region|zone|sector|territory/]),
     elapsed: findColKey(columns, [/^elapsed\s*to\s*closure$/, /elapsed/, /lead\s*time/]),
     request_age: findColKey(columns, [/^request\s*age$/, /^prf\s*age$/]),
     notif_date: findColKey(columns, [/^notif\.?\s*date$/, /^notification\s*date$/, /created\s*(on|date|at)|date\s*created/, /^(report|order|posting|request|start|trans(action)?|entry|log|opened)\s*date$/, /^created$/, /^date$/]),
@@ -1146,6 +1156,13 @@ function parseFlexibleDate(v) {
   }
   const s = String(v).trim();
   if (!s || s === '00000000') return null;
+  if (/^\d{5}(\.\d+)?$/.test(s)) {
+    const serial = Number(s);
+    if (serial > 20000 && serial < 80000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + Math.trunc(serial) * 86400000);
+      return dt.getUTCFullYear() >= 1990 && dt.getUTCFullYear() <= 2100 ? dt : null;
+    }
+  }
   if (/^\d{8}$/.test(s)) {
     return makeValidUtcDate(+s.slice(0, 4), +s.slice(4, 6), +s.slice(6, 8));
   }
@@ -1195,16 +1212,32 @@ function getIsoWeekInfo(dt) {
   return { isoYear: tmp.getUTCFullYear(), isoWeek: weekNo, monday };
 }
 
+const NON_DATE_TOKENS = new Set(['', '0', '00000000', '-', '—', '--', 'na', 'n/a', 'null', 'none']);
+
+function parseMonthNum(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = toNum(v);
+  if (n !== null && Number.isInteger(n) && n >= 1 && n <= 12) return n;
+  const s = String(v).trim().toLowerCase();
+  if (!s) return null;
+  if (MONTH_MAP[s]) return MONTH_MAP[s];
+  const mPrefix = s.match(/^([a-z]{3,9})/);
+  if (mPrefix && MONTH_MAP[mPrefix[1]]) return MONTH_MAP[mPrefix[1]];
+  return null;
+}
+
 function classifyOutcome(cells, keys) {
   const st = keys.status2 ? String(cells[keys.status2] || '').trim().toLowerCase() : '';
   const sla = keys.sla_status ? String(cells[keys.sla_status] || '').trim().toLowerCase() : '';
+  const rawComp = keys.completn_date ? String(cells[keys.completn_date] ?? '').trim().toLowerCase() : '';
+  const hasCompDate = Boolean(keys.completn_date && !NON_DATE_TOKENS.has(rawComp));
   const isClosed =
     st.includes('closed') ||
     st.includes('comp') ||
     st.includes('done') ||
     st.includes('clsd') ||
     st.includes('teco') ||
-    Boolean(keys.completn_date && cells[keys.completn_date]);
+    hasCompDate;
   const isZeroPct = /^0(\.0+)?%$/.test(sla);
   const isOverdue =
     isZeroPct ||
@@ -1255,6 +1288,29 @@ function parseColFilters(raw, columns) {
   }
 }
 
+const NON_RECORD_DATE_COL_RE = /\b(date\s*today|today|due\s*date|sla\s*due|required\s*end|run\s*date|print\s*date)\b/i;
+
+function extractRowDate(cells, keys, columns = null) {
+  let dt = keys.notif_date ? parseFlexibleDate(cells[keys.notif_date]) : null;
+  if (!dt && keys.completn_date) dt = parseFlexibleDate(cells[keys.completn_date]);
+  if (!dt && keys.year && keys.month) {
+    const yv = toNum(cells[keys.year]);
+    const mv = parseMonthNum(cells[keys.month]);
+    if (yv && mv && yv >= 1990 && yv <= 2100) {
+      dt = makeValidUtcDate(Math.trunc(yv), mv, 1);
+    }
+  }
+  if (!dt && Array.isArray(columns)) {
+    for (const col of columns) {
+      if (col.isDate && !NON_RECORD_DATE_COL_RE.test(col.label || '')) {
+        dt = parseFlexibleDate(cells[col.key]);
+        if (dt) break;
+      }
+    }
+  }
+  return dt;
+}
+
 function extractRowYear(cells, keys, columns = null) {
   if (keys.notif_date) {
     const dt = parseFlexibleDate(cells[keys.notif_date]);
@@ -1270,13 +1326,131 @@ function extractRowYear(cells, keys, columns = null) {
   }
   if (Array.isArray(columns)) {
     for (const col of columns) {
-      if (col.isDate) {
+      if (col.isDate && !NON_RECORD_DATE_COL_RE.test(col.label || '')) {
         const dt = parseFlexibleDate(cells[col.key]);
         if (dt) return String(dt.getUTCFullYear());
       }
     }
   }
   return null;
+}
+
+function formatUtcIsoDate(dt) {
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+function parseValidIsoYmd(raw) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw || '').trim());
+  if (!m) return '';
+  return makeValidUtcDate(+m[1], +m[2], +m[3]) ? `${m[1]}-${m[2]}-${m[3]}` : '';
+}
+
+function resolveChartDateFilter(qObj = {}) {
+  const presetRaw = String(qObj.chartPreset || 'all').trim();
+  const preset = ['all', 'yesterday', 'lastWeek', 'lastMonth', 'lastYear', 'custom'].includes(presetRaw) ? presetRaw : 'all';
+  const refRaw = String(qObj.refDate || '').trim();
+  const refMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(refRaw);
+  const nowUtc = new Date();
+  const baseDate = refMatch
+    ? makeValidUtcDate(+refMatch[1], +refMatch[2], +refMatch[3]) || new Date(Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate()))
+    : new Date(Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate()));
+
+  let exactIso = '';
+  let dateFrom = '';
+  let dateTo = '';
+  let monthNum = null;
+  let yearStr = '';
+  let summaryLabel = '';
+
+  const dateFromRaw = parseValidIsoYmd(qObj.dateFrom);
+  const dateToRaw = parseValidIsoYmd(qObj.dateTo);
+  const customDateRaw = parseValidIsoYmd(qObj.customDate);
+  const customMonthRaw = String(qObj.customMonth || '').trim();
+  const customYearRaw = String(qObj.customYear || '').trim();
+
+  if (preset === 'yesterday') {
+    const yest = new Date(baseDate.getTime() - 86400000);
+    exactIso = formatUtcIsoDate(yest);
+    dateFrom = exactIso;
+    dateTo = exactIso;
+    summaryLabel = `Date=Yesterday (${exactIso})`;
+  } else if (preset === 'lastWeek') {
+    const wkStart = new Date(baseDate.getTime() - 7 * 86400000);
+    const wkEnd = new Date(baseDate.getTime() - 86400000);
+    dateFrom = formatUtcIsoDate(wkStart);
+    dateTo = formatUtcIsoDate(wkEnd);
+    summaryLabel = `Date=Last Week (${dateFrom} to ${dateTo})`;
+  } else if (preset === 'lastMonth') {
+    const lm = new Date(Date.UTC(baseDate.getUTCFullYear(), baseDate.getUTCMonth() - 1, 1));
+    monthNum = lm.getUTCMonth() + 1;
+    yearStr = String(lm.getUTCFullYear());
+    summaryLabel = `Date=Last Month (${MONTH_ABBR[monthNum - 1]} ${yearStr})`;
+  } else if (preset === 'lastYear') {
+    yearStr = String(baseDate.getUTCFullYear() - 1);
+    summaryLabel = `Date=Last Year (${yearStr})`;
+  } else {
+    dateFrom = dateFromRaw || customDateRaw || '';
+    dateTo = dateToRaw || (dateFromRaw ? '' : customDateRaw) || '';
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      const tmp = dateFrom;
+      dateFrom = dateTo;
+      dateTo = tmp;
+    }
+    if (dateFrom && dateTo) {
+      if (dateFrom === dateTo) {
+        exactIso = dateFrom;
+        summaryLabel = `Date=${dateFrom}`;
+      } else {
+        summaryLabel = `Date=${dateFrom} to ${dateTo}`;
+      }
+    } else if (dateFrom) {
+      summaryLabel = `Date>=${dateFrom}`;
+    } else if (dateTo) {
+      summaryLabel = `Date<=${dateTo}`;
+    } else {
+      const parsedMo = parseMonthNum(customMonthRaw);
+      if (parsedMo) monthNum = parsedMo;
+      if (/^(19|20)\d{2}$/.test(customYearRaw)) yearStr = customYearRaw;
+      if (monthNum && yearStr) summaryLabel = `Date=${MONTH_ABBR[monthNum - 1]} ${yearStr}`;
+      else if (monthNum) summaryLabel = `Month=${MONTH_ABBR[monthNum - 1]}`;
+      else if (yearStr) summaryLabel = `Year=${yearStr}`;
+    }
+  }
+
+  return {
+    active: Boolean(exactIso || dateFrom || dateTo || monthNum || yearStr),
+    exactIso,
+    dateFrom,
+    dateTo,
+    monthNum,
+    yearStr,
+    summaryLabel,
+  };
+}
+
+function rowMatchesChartDate(cells, keys, columns, dateSpec) {
+  if (!dateSpec || !dateSpec.active) return true;
+  const dt = extractRowDate(cells, keys, columns);
+  if (dateSpec.dateFrom || dateSpec.dateTo) {
+    if (!dt) return false;
+    const iso = formatUtcIsoDate(dt);
+    if (dateSpec.dateFrom && iso < dateSpec.dateFrom) return false;
+    if (dateSpec.dateTo && iso > dateSpec.dateTo) return false;
+    return true;
+  }
+  if (dateSpec.exactIso) {
+    return Boolean(dt && formatUtcIsoDate(dt) === dateSpec.exactIso);
+  }
+  if (dateSpec.yearStr) {
+    const ry = dt ? String(dt.getUTCFullYear()) : extractRowYear(cells, keys, columns);
+    if (ry !== dateSpec.yearStr) return false;
+  }
+  if (dateSpec.monthNum) {
+    let rm = dt ? dt.getUTCMonth() + 1 : null;
+    if (!rm && keys.month) rm = parseMonthNum(cells[keys.month]);
+    if (rm !== dateSpec.monthNum) return false;
+  }
+  return true;
 }
 
 function applyFiltersAndSort(columns, rows, qObj = {}) {
@@ -1299,6 +1473,7 @@ function applyFiltersAndSort(columns, rows, qObj = {}) {
   const sla = String(qObj.sla || 'ALL').trim();
   const createdBy = String(qObj.created_by || 'ALL').trim();
   const yearVal = String(qObj.year || 'ALL').trim();
+  const chartDateSpec = resolveChartDateFilter(qObj);
 
   const parts = [];
   if (area !== 'ALL') parts.push(`Area=${area}`);
@@ -1308,6 +1483,7 @@ function applyFiltersAndSort(columns, rows, qObj = {}) {
   if (sla !== 'ALL') parts.push(`SLA=${sla}`);
   if (createdBy !== 'ALL') parts.push(`CreatedBy=${createdBy}`);
   if (yearVal && yearVal.toUpperCase() !== 'ALL') parts.push(`Year=${yearVal}`);
+  if (chartDateSpec.active && chartDateSpec.summaryLabel) parts.push(chartDateSpec.summaryLabel);
   for (const [fkey, fvals] of Object.entries(colFilters)) {
     const sortedVals = [...fvals].map((v) => (v === BLANK_TOKEN ? '(Blanks)' : v)).sort();
     const shown = sortedVals.slice(0, 4).join(', ');
@@ -1349,6 +1525,7 @@ function applyFiltersAndSort(columns, rows, qObj = {}) {
         }
       }
       if (yearVal && yearVal.toUpperCase() !== 'ALL' && extractRowYear(c, keys, columns) !== yearVal) return false;
+      if (chartDateSpec.active && !rowMatchesChartDate(c, keys, columns, chartDateSpec)) return false;
       for (const [fk, allowed] of Object.entries(colFilters)) {
         const txt = cellText(c[fk]);
         if (!allowed.has(txt === '' ? BLANK_TOKEN : txt)) return false;
@@ -1574,17 +1751,76 @@ function buildPivot(rows, rowKey, colKey, keys, rowLabel, colLabel, metricMode =
   return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues, rows: pivotRows, colTotals, grandTotal };
 }
 
-function extractRowDate(cells, keys) {
-  let dt = keys.notif_date ? parseFlexibleDate(cells[keys.notif_date]) : null;
-  if (!dt && keys.completn_date) dt = parseFlexibleDate(cells[keys.completn_date]);
-  if (!dt && keys.year && keys.month) {
-    const yv = toNum(cells[keys.year]);
-    const mv = toNum(cells[keys.month]);
-    if (yv && mv && yv >= 1990 && yv <= 2100 && mv >= 1 && mv <= 12) {
-      dt = makeValidUtcDate(Math.trunc(yv), Math.trunc(mv), 1);
+function aggregateBarEntries(mapObj, maxBars = 15) {
+  const sorted = [...mapObj.entries()].sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0]));
+  const keep = sorted.length > maxBars ? sorted.slice(0, maxBars - 1) : sorted;
+  const out = keep.map(([name, v]) => ({
+    name,
+    ...v,
+    compliancePct: v.onTime + v.overdue ? Math.round((v.onTime / (v.onTime + v.overdue)) * 1000) / 10 : 0,
+  }));
+  if (sorted.length > maxBars) {
+    const rest = sorted.slice(maxBars - 1);
+    const agg = { total: 0, onTime: 0, overdue: 0, other: 0 };
+    for (const [, v] of rest) {
+      agg.total += v.total;
+      agg.onTime += v.onTime;
+      agg.overdue += v.overdue;
+      agg.other += v.other;
+    }
+    const denom = agg.onTime + agg.overdue;
+    out.push({
+      name: `Other (${rest.length})`,
+      ...agg,
+      compliancePct: denom ? Math.round((agg.onTime / denom) * 1000) / 10 : 0,
+    });
+  }
+  return out;
+}
+
+function summarizeDimensionStat(rows, colKey, fallbackLabel, columns) {
+  const colMeta = colKey ? columns.find((c) => c.key === colKey) : null;
+  const label = colMeta?.label || fallbackLabel;
+  if (!colKey) {
+    return {
+      found: false,
+      columnLabel: label,
+      totalRows: rows.length,
+      populatedCount: 0,
+      blankCount: rows.length,
+      distinctCount: 0,
+      breakdown: [],
+    };
+  }
+  const counts = new Map();
+  let populatedCount = 0;
+  let blankCount = 0;
+  for (const r of rows) {
+    const txt = cellText(r.cells[colKey]);
+    if (!txt) {
+      blankCount++;
+    } else {
+      populatedCount++;
+      counts.set(txt, (counts.get(txt) || 0) + 1);
     }
   }
-  return dt;
+  const breakdown = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 8)
+    .map(([name, count]) => ({
+      name,
+      count,
+      pct: rows.length ? Math.round((count / rows.length) * 1000) / 10 : 0,
+    }));
+  return {
+    found: true,
+    columnLabel: label,
+    totalRows: rows.length,
+    populatedCount,
+    blankCount,
+    distinctCount: counts.size,
+    breakdown,
+  };
 }
 
 function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRows = null, allRowsForYears = null) {
@@ -1612,6 +1848,7 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
   let openAgeCnt = 0;
   let allAgeSum = 0;
   let allAgeCnt = 0;
+  let rowsWithoutDateCount = 0;
 
   const daily = new Map();
   const weekly = new Map();
@@ -1683,8 +1920,10 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
       else cb.other++;
     }
 
-    const dt = extractRowDate(c, keys);
-    if (dt) {
+    const dt = extractRowDate(c, keys, columns);
+    if (!dt) {
+      rowsWithoutDateCount++;
+    } else {
       const y = dt.getUTCFullYear();
       const m = dt.getUTCMonth();
       const d = dt.getUTCDate();
@@ -1751,16 +1990,8 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
   }
 
   const slaDenom = onTimeCount + overdueCount;
-  const wcBarsList = [...wcBars.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 12).map(([name, v]) => ({
-    name,
-    ...v,
-    compliancePct: v.onTime + v.overdue ? Math.round((v.onTime / (v.onTime + v.overdue)) * 1000) / 10 : 0,
-  }));
-  const companyBarsList = [...companyBars.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 12).map(([name, v]) => ({
-    name,
-    ...v,
-    compliancePct: v.onTime + v.overdue ? Math.round((v.onTime / (v.onTime + v.overdue)) * 1000) / 10 : 0,
-  }));
+  const wcBarsList = aggregateBarEntries(wcBars, 15);
+  const companyBarsList = aggregateBarEntries(companyBars, 15);
   const compColLabel = columns.find((c) => c.key === compKey)?.label || 'Company / Entity';
   const openCount = rows.length - closedCount;
   const computedAvgAge =
@@ -1774,9 +2005,17 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
         : 0
       : 0;
 
+  const headerStats = {
+    location: summarizeDimensionStat(rows, keys.location, 'Location', columns),
+    area: summarizeDimensionStat(rows, keys.area, 'Area', columns),
+    status: summarizeDimensionStat(rows, keys.status2, 'Status', columns),
+    mainWorkCenter: summarizeDimensionStat(rows, keys.workcenter, 'Main Work Center', columns),
+  };
+
   return {
     totalRows: totalWorkbookRows ?? allRows.length,
     filteredRows: rows.length,
+    rowsWithoutDateCount,
     closedCount,
     openCount,
     overdueCount,
@@ -1785,6 +2024,7 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
     avgElapsedDays: elCnt ? Math.round((elSum / elCnt) * 10) / 10 : 0,
     avgRequestAge: computedAvgAge,
     availableYears,
+    headerStats,
     dailySeries: finalizeSeries(daily),
     monthlySeries: finalizeSeries(monthly),
     weeklySeries: finalizeSeries(weekly),
@@ -2125,11 +2365,17 @@ function sanitizeFilterStatePayload(rawState) {
   return {
     filters: cleanFilters,
     sort: cleanSort,
-    group: String(raw.group || 'all').slice(0, 80),
+    group: 'all',
     scope: String(raw.scope || 'ALL').slice(0, 120),
     exact: Boolean(raw.exact),
     q: String(raw.q || '').slice(0, 200),
     year: String(raw.year || 'ALL').slice(0, 16),
+    chartPreset: String(raw.chartPreset || 'all').slice(0, 20),
+    dateFrom: String(raw.dateFrom || '').slice(0, 16),
+    dateTo: String(raw.dateTo || '').slice(0, 16),
+    customDate: String(raw.customDate || '').slice(0, 16),
+    customMonth: String(raw.customMonth || '').slice(0, 16),
+    customYear: String(raw.customYear || '').slice(0, 16),
     visibleCols: cleanVisibleCols,
   };
 }
@@ -2239,21 +2485,70 @@ app.get('/api/batches/:id/export/excel', (req, res) => {
   const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
   if (!rec) return res.status(404).json({ error: 'Batch not found' });
   const columns = JSON.parse(rec.columns_json);
-  const [rows, filterSummary] = applyFiltersAndSort(columns, deserializeRows(rec), req.query);
+  const allRows = deserializeRows(rec);
+  const [rows, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
   const exportCols = resolveExportColumns(columns, req.query);
+  const keys = resolveKeys(columns);
+  const analytics = computeAnalytics(columns, rows, 'ALL', allRows.length, allRows);
+
   const wb = XLSX.utils.book_new();
   const dataRows = [exportCols.map((c) => c.label), ...rows.map((r) => exportCols.map((c) => r.cells[c.key] ?? ''))];
-  const ws = XLSX.utils.aoa_to_sheet(dataRows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Grid View');
-  const out = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const wsGrid = XLSX.utils.aoa_to_sheet(dataRows);
+  XLSX.utils.book_append_sheet(wb, wsGrid, 'Grid View');
+
+  // Sheet 2: Filtered Stat Cards (Location, Area, Status, Main Work Center) + Chart Data Tables
+  const hs = analytics.headerStats || {};
+  const summaryAoa = [
+    ['LedgerGrid Operations — Filtered Report Summary'],
+    ['Workbook', rec.file_name, 'Sheet', rec.sheet_name],
+    ['Filter Scope', filterSummary || 'All Records (No Active Filter)', 'Matching Rows', rows.length, 'Total Workbook Rows', allRows.length],
+    [],
+    ['4 HEADER STAT CARDS (FILTERED DATA ONLY)'],
+    ['Card', 'Matched Rows', 'Populated', 'Distinct Values', 'Top Breakdown (Filtered Count & Share)'],
+    ...[
+      ['Location', hs.location],
+      ['Area', hs.area],
+      ['Status', hs.status],
+      ['Main Work Center', hs.mainWorkCenter],
+    ].map(([title, st]) => {
+      const bStr = st?.found
+        ? st.breakdown.map((b) => `${b.name}: ${b.count} (${b.pct}%)`).join(' | ') || 'No populated values'
+        : 'Column not found in workbook';
+      return [title, st?.totalRows ?? rows.length, st?.populatedCount ?? 0, st?.distinctCount ?? 0, bStr];
+    }),
+    [],
+    ['CHART 1 & 4 — PERIOD TREND (MONTHLY / DAILY)'],
+    ['Period', 'Intake', 'Closed', 'On Time', 'Overdue', 'SLA %'],
+    ...((analytics.monthlySeries.length <= 1 && analytics.dailySeries.length ? analytics.dailySeries : analytics.monthlySeries).map((s) => [
+      s.label, s.total, s.closed, s.onTime, s.overdue, `${s.slaCompliancePct}%`,
+    ])),
+    [],
+    ['CHART 2 — WORK CENTER SLA SPLIT'],
+    ['Main Work Center', 'Total', 'On Time', 'Overdue', 'Open / Other', 'SLA %'],
+    ...analytics.workCenterBars.map((w) => [w.name, w.total, w.onTime, w.overdue, w.other, `${w.compliancePct}%`]),
+    [],
+    ['CHART 3 — WEEKLY / DAILY OPERATIONS VOLUME'],
+    ['Period', 'Total Intake', 'Closed', 'Overdue'],
+    ...((analytics.monthlySeries.length <= 1 && analytics.dailySeries.length ? analytics.dailySeries : analytics.weeklySeries).map((w) => [
+      w.label, w.total, w.closed, w.overdue,
+    ])),
+    [],
+    ['CHART 5 — COMPANY / BREAKDOWN'],
+    [analytics.companyColumnLabel || 'Breakdown', 'Total', 'On Time', 'Overdue', 'Open / Other', 'SLA %'],
+    ...analytics.companyBreakdown.map((c) => [c.name, c.total, c.onTime, c.overdue, c.other, `${c.compliancePct}%`]),
+  ];
+  const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+  XLSX.utils.book_append_sheet(wb, wsSummary, 'Cards & Charts Summary');
+
+  const out = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', compression: true });
   const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
   const isSubset = Boolean(filterSummary) || exportCols.length < columns.length;
-  const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
+  const suffix = isSubset ? 'Filtered_Report' : 'Full_Report';
   res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.xlsx"`);
   res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(out);
 });
 
-// ---- Pure-Node Complete Landscape A4 PDF 1.4 Builder (All Pivots, All Columns, All Rows) ----
+// ---- Pure-Node Complete Landscape A4 PDF 1.4 Builder (Cards, Charts JPEG/Vector, All Columns & Rows) ----
 function pdfSafeText(val) {
   return String(val ?? '')
     .replace(/[\u2013\u2014]/g, '-')
@@ -2285,39 +2580,69 @@ function wrapCellLines(val, maxChars) {
   return out.length ? out : ['-'];
 }
 
+function parseJpegInfo(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let off = 2;
+  while (off + 8 < buf.length) {
+    if (buf[off] !== 0xff) {
+      off += 1;
+      continue;
+    }
+    const marker = buf[off + 1];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      off += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(off + 2);
+    if ((marker === 0xc0 || marker === 0xc2) && off + 9 < buf.length) {
+      const height = buf.readUInt16BE(off + 5);
+      const width = buf.readUInt16BE(off + 7);
+      const comps = buf[off + 9];
+      if (width > 0 && height > 0) {
+        return { width, height, colorSpace: comps === 1 ? '/DeviceGray' : '/DeviceRGB' };
+      }
+    }
+    if (segLen < 2) break;
+    off += 2 + segLen;
+  }
+  return null;
+}
+
 function createLandscapePdfDoc() {
   const pageW = 841.89;
   const pageH = 595.28;
   const margin = 24;
   const bottomLimit = 28;
-  const pages = [];
-  let ops = [];
+  const pages = []; // { ops: [], xobjs: Set<string> }
+  const images = []; // { name, buf, width, height, colorSpace }
+  let curPage = null;
   let y = pageH - margin;
 
   function ensurePage() {
-    if (!pages.length) {
-      ops = [];
-      pages.push(ops);
+    if (!pages.length || !curPage) {
+      curPage = { ops: [], xobjs: new Set() };
+      pages.push(curPage);
       y = pageH - margin;
     }
   }
 
   function newPage() {
-    ops = [];
-    pages.push(ops);
+    curPage = { ops: [], xobjs: new Set() };
+    pages.push(curPage);
     y = pageH - margin;
   }
 
   function drawText(text, x, ty, font = 'F1', size = 8, rgb = [0.09, 0.09, 0.11]) {
-    ops.push(`BT /${font} ${size} Tf ${rgb[0]} ${rgb[1]} ${rgb[2]} rg 1 0 0 1 ${x.toFixed(2)} ${ty.toFixed(2)} Tm (${pdfEsc(text)}) Tj ET`);
+    curPage.ops.push(`BT /${font} ${size} Tf ${rgb[0]} ${rgb[1]} ${rgb[2]} rg 1 0 0 1 ${x.toFixed(2)} ${ty.toFixed(2)} Tm (${pdfEsc(text)}) Tj ET`);
   }
 
   function fillRect(x, ry, w, h, rgb) {
-    ops.push(`q ${rgb[0]} ${rgb[1]} ${rgb[2]} rg ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f Q`);
+    curPage.ops.push(`q ${rgb[0]} ${rgb[1]} ${rgb[2]} rg ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f Q`);
   }
 
   function strokeRect(x, ry, w, h, rgb = [0.84, 0.84, 0.87], lw = 0.4) {
-    ops.push(`q ${lw} w ${rgb[0]} ${rgb[1]} ${rgb[2]} RG ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S Q`);
+    curPage.ops.push(`q ${lw} w ${rgb[0]} ${rgb[1]} ${rgb[2]} RG ${x.toFixed(2)} ${ry.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S Q`);
   }
 
   function addHeading(text, size = 12, bold = true) {
@@ -2330,6 +2655,98 @@ function createLandscapePdfDoc() {
   function addSpacer(px = 8) {
     ensurePage();
     y -= px;
+  }
+
+  function addHeaderCards(cards) {
+    ensurePage();
+    const cw = pageW - margin * 2;
+    const gap = 10;
+    const cardW = (cw - gap * (cards.length - 1)) / cards.length;
+    const cardH = 108;
+    if (y - cardH < bottomLimit) newPage();
+    const topY = y;
+    const boxY = topY - cardH;
+    cards.forEach((card, idx) => {
+      const cx = margin + idx * (cardW + gap);
+      fillRect(cx, boxY, cardW, cardH, [0.97, 0.97, 0.99]);
+      strokeRect(cx, boxY, cardW, cardH, [0.82, 0.84, 0.88], 0.6);
+      drawText(card.title.toUpperCase(), cx + 8, topY - 14, 'F2', 7.5, [0.35, 0.38, 0.45]);
+      drawText(String(card.countText), cx + 8, topY - 30, 'F2', 14, [0.06, 0.07, 0.1]);
+      drawText(String(card.metaText), cx + 8, topY - 42, 'F1', 7, [0.35, 0.38, 0.45]);
+      (card.lines || []).slice(0, 4).forEach((ln, li) => {
+        drawText(ln.slice(0, 34), cx + 8, topY - 56 - li * 11, 'F1', 7, [0.15, 0.17, 0.22]);
+      });
+    });
+    y = boxY - 8;
+  }
+
+  function addChartGridJpegs(chartImgs) {
+    if (!chartImgs.length) return;
+    ensurePage();
+    const cw = pageW - margin * 2;
+    const gap = 12;
+    const halfW = (cw - gap) / 2;
+    for (let i = 0; i < chartImgs.length; i++) {
+      const item = chartImgs[i];
+      const buf = item.buf;
+      const info = parseJpegInfo(buf);
+      if (!info) continue;
+      const isFull = Boolean(item.wide) || (i === chartImgs.length - 1 && i % 2 === 0);
+      const slotW = isFull ? cw : halfW;
+      const maxH = isFull ? 215 : 195;
+      const aspect = info.height / info.width;
+      const drawW = Math.min(slotW - 8, maxH / aspect);
+      const drawH = drawW * aspect;
+      const boxH = drawH + 22;
+
+      const colSlot = isFull ? 0 : (i % 2);
+      if (colSlot === 0 || isFull) {
+        if (y - boxH < bottomLimit) newPage();
+      }
+      const x = margin + (isFull ? 0 : colSlot * (halfW + gap));
+      const topY = y;
+      const boxY = topY - boxH;
+      strokeRect(x, boxY, slotW, boxH, [0.84, 0.85, 0.89], 0.5);
+      drawText(item.title || 'Chart', x + 8, topY - 13, 'F2', 8, [0.09, 0.09, 0.11]);
+
+      const imName = `Im${images.length + 1}`;
+      images.push({ name: imName, buf, width: info.width, height: info.height, colorSpace: info.colorSpace });
+      curPage.xobjs.add(imName);
+      const imgX = x + (slotW - drawW) / 2;
+      const imgY = boxY + 4;
+      curPage.ops.push(`q ${drawW.toFixed(2)} 0 0 ${drawH.toFixed(2)} ${imgX.toFixed(2)} ${imgY.toFixed(2)} cm /${imName} Do Q`);
+
+      if (isFull || colSlot === 1 || i === chartImgs.length - 1) {
+        y = boxY - 10;
+      }
+    }
+  }
+
+  function addVectorBarPanel(title, items) {
+    ensurePage();
+    const bars = items.slice(0, 8);
+    const panelH = 26 + Math.max(1, bars.length) * 14 + 8;
+    if (y - panelH < bottomLimit) newPage();
+    const cw = pageW - margin * 2;
+    const topY = y;
+    const boxY = topY - panelH;
+    strokeRect(margin, boxY, cw, panelH, [0.84, 0.85, 0.89], 0.5);
+    drawText(title, margin + 8, topY - 14, 'F2', 8.5, [0.06, 0.07, 0.1]);
+    if (!bars.length) {
+      drawText('No chart rows in active filter scope.', margin + 8, topY - 30, 'F1', 7.5, [0.4, 0.4, 0.45]);
+    } else {
+      const maxVal = Math.max(1, ...bars.map((b) => Number(b.total || 0)));
+      const labelW = 140;
+      const barMaxW = cw - labelW - 110;
+      bars.forEach((b, idx) => {
+        const ry = topY - 28 - idx * 14;
+        drawText(String(b.label || b.name || '').slice(0, 26), margin + 8, ry + 2, 'F1', 7, [0.12, 0.13, 0.16]);
+        const bw = (Number(b.total || 0) / maxVal) * barMaxW;
+        fillRect(margin + labelW, ry + 1, Math.max(2, bw), 8, [0.14, 0.39, 0.92]);
+        drawText(`${b.total} rows (Closed/OnTime: ${b.onTime ?? b.closed ?? 0}, Overdue: ${b.overdue ?? 0})`, margin + labelW + bw + 6, ry + 2, 'F1', 6.8, [0.3, 0.32, 0.38]);
+      });
+    }
+    y = boxY - 8;
   }
 
   function addTable({ headers, rows, colWidths, fontSize = 6.8, lineHeight = 8.4 }) {
@@ -2352,13 +2769,14 @@ function createLandscapePdfDoc() {
         });
         cx += colWidths[i];
       }
+      curPage.ops.push('0.35 w 0.85 0.85 0.88 RG');
       y = boxY;
     }
 
     drawTableHeader();
     rows.forEach((row, rIdx) => {
       const wrappedCols = colWidths.map((_, i) => wrapCellLines(row[i] ?? '-', maxCharsArr[i]));
-      const rowH = Math.max(1, ...wrappedCols.map((lines) => lines.length)) * lineHeight + 5;
+      const rowH = Math.max(1, ...wrappedCols.map((lines) => lines.length)) * lineHeight + 3.6;
       if (y - rowH < bottomLimit) {
         newPage();
         drawTableHeader();
@@ -2366,16 +2784,28 @@ function createLandscapePdfDoc() {
       const topY = y;
       const boxY = topY - rowH;
       if (rIdx % 2 === 1) {
-        fillRect(margin, boxY, totalW, rowH, [0.97, 0.97, 0.98]);
+        curPage.ops.push(`0.97 0.97 0.98 rg ${margin.toFixed(1)} ${boxY.toFixed(1)} ${totalW.toFixed(1)} ${rowH.toFixed(1)} re f`);
       }
+      const borderLines = [`${margin.toFixed(1)} ${boxY.toFixed(1)} ${totalW.toFixed(1)} ${rowH.toFixed(1)} re`];
       let cx = margin;
+      for (let i = 0; i < colWidths.length - 1; i++) {
+        cx += colWidths[i];
+        borderLines.push(`${cx.toFixed(1)} ${boxY.toFixed(1)} m ${cx.toFixed(1)} ${topY.toFixed(1)} l`);
+      }
+      borderLines.push('S');
+      curPage.ops.push(borderLines.join(' '));
+      cx = margin;
+      const textOps = [`BT /F1 ${fontSize} Tf 0.09 0.09 0.11 rg`];
       for (let i = 0; i < colWidths.length; i++) {
-        strokeRect(cx, boxY, colWidths[i], rowH, [0.85, 0.85, 0.88], 0.35);
-        wrappedCols[i].forEach((ln, li) => {
-          drawText(ln, cx + 3, topY - 3 - (li + 0.82) * lineHeight, 'F1', fontSize, [0.09, 0.09, 0.11]);
-        });
+        const lines = wrappedCols[i];
+        for (let li = 0; li < lines.length; li++) {
+          const ty = topY - 2.4 - (li + 0.82) * lineHeight;
+          textOps.push(`1 0 0 1 ${(cx + 3).toFixed(1)} ${ty.toFixed(1)} Tm (${pdfEsc(lines[li])}) Tj`);
+        }
         cx += colWidths[i];
       }
+      textOps.push('ET');
+      curPage.ops.push(textOps.join(' '));
       y = boxY;
     });
   }
@@ -2383,17 +2813,6 @@ function createLandscapePdfDoc() {
   function toBuffer() {
     ensurePage();
     const totalPages = pages.length;
-    const objects = [];
-    // 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold
-    objects.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
-    const pageObjNums = [];
-    for (let p = 0; p < totalPages; p++) {
-      pageObjNums.push(5 + p * 2);
-    }
-    objects.push(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${totalPages} >>\nendobj\n`);
-    objects.push('3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
-    objects.push('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n');
-
     const chunks = [Buffer.from('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n', 'latin1')];
     const offsets = [0];
     let bytePos = chunks[0].length;
@@ -2404,23 +2823,45 @@ function createLandscapePdfDoc() {
       bytePos += buf.length;
     }
 
-    for (const objStr of objects) {
-      pushObjBuffer(Buffer.from(objStr, 'latin1'));
+    const pageObjNums = [];
+    for (let p = 0; p < totalPages; p++) {
+      pageObjNums.push(5 + p * 2);
     }
+    const imgStartNum = 5 + totalPages * 2;
+    const imgObjNumMap = new Map();
+    images.forEach((img, idx) => imgObjNumMap.set(img.name, imgStartNum + idx));
+
+    pushObjBuffer(Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'latin1'));
+    pushObjBuffer(Buffer.from(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${totalPages} >>\nendobj\n`, 'latin1'));
+    pushObjBuffer(Buffer.from('3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n', 'latin1'));
+    pushObjBuffer(Buffer.from('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n', 'latin1'));
 
     for (let p = 0; p < totalPages; p++) {
       const pageNum = 5 + p * 2;
       const contentNum = pageNum + 1;
-      const pageOps = [...pages[p]];
+      const pageOps = [...pages[p].ops];
       pageOps.push(
         `BT /F1 7 Tf 0.45 0.45 0.50 rg 1 0 0 1 ${(pageW - 95).toFixed(2)} 12.00 Tm (Page ${p + 1} of ${totalPages}) Tj ET`
       );
-      const compressed = zlib.deflateSync(Buffer.from(pageOps.join('\n'), 'latin1'));
-      const pageObj = `${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentNum} 0 R >>\nendobj\n`;
+      const compressed = zlib.deflateSync(Buffer.from(pageOps.join('\n'), 'latin1'), { level: 9 });
+      const xobjRefs = [...pages[p].xobjs].map((n) => `/${n} ${imgObjNumMap.get(n)} 0 R`).join(' ');
+      const xobjDict = xobjRefs ? ` /XObject << ${xobjRefs} >>` : '';
+      const pageObj = `${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobjDict} >> /Contents ${contentNum} 0 R >>\nendobj\n`;
       pushObjBuffer(Buffer.from(pageObj, 'latin1'));
       const streamHead = Buffer.from(`${contentNum} 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`, 'latin1');
       const streamFoot = Buffer.from('\nendstream\nendobj\n', 'latin1');
       pushObjBuffer(Buffer.concat([streamHead, compressed, streamFoot]));
+    }
+
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      const objNum = imgStartNum + i;
+      const head = Buffer.from(
+        `${objNum} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace ${img.colorSpace} /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.buf.length} >>\nstream\n`,
+        'latin1'
+      );
+      const foot = Buffer.from('\nendstream\nendobj\n', 'latin1');
+      pushObjBuffer(Buffer.concat([head, img.buf, foot]));
     }
 
     const xrefStart = bytePos;
@@ -2433,10 +2874,10 @@ function createLandscapePdfDoc() {
     return Buffer.concat(chunks);
   }
 
-  return { addHeading, addSpacer, addTable, newPage, toBuffer, contentWidth: pageW - margin * 2 };
+  return { addHeading, addSpacer, addHeaderCards, addChartGridJpegs, addVectorBarPanel, addTable, newPage, toBuffer, contentWidth: pageW - margin * 2 };
 }
 
-app.get('/api/batches/:id/export/pdf', (req, res) => {
+function handleBatchPdfExport(req, res) {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
   const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
@@ -2446,37 +2887,58 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
   const allRows = deserializeRows(rec);
   const [rows, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
   const exportCols = resolveExportColumns(columns, req.query);
-  const analytics = computeAnalytics(columns, rows, 'ALL');
+  const analytics = computeAnalytics(columns, rows, 'ALL', allRows.length, allRows);
+  const hs = analytics.headerStats || {};
+
+  const rawChartImages = Array.isArray(req.body?.chartImages) ? req.body.chartImages : [];
+  const chartImgs = [];
+  for (const item of rawChartImages.slice(0, 6)) {
+    const dataUrl = String(item?.dataUrl || '');
+    const m = /^data:image\/jpe?g;base64,([A-Za-z0-9+/=]+)$/i.exec(dataUrl);
+    if (m) {
+      chartImgs.push({ title: String(item.title || 'Chart'), wide: Boolean(item.wide), buf: Buffer.from(m[1], 'base64') });
+    }
+  }
 
   const pdf = createLandscapePdfDoc();
   const cw = pdf.contentWidth;
   pdf.addHeading(`LedgerGrid Operations Report - ${rec.file_name}`, 14, true);
   pdf.addHeading(
-    `Sheet: ${rec.sheet_name} | ${filterSummary ? `Scope: ${filterSummary}` : `Total Items: ${rec.row_count}`} | Exported Rows: ${rows.length} | Visible Columns: ${exportCols.length} of ${columns.length} | Generated: ${new Date().toISOString()}`,
+    `Sheet: ${rec.sheet_name} | ${filterSummary ? `Scope: ${filterSummary}` : `Total Items: ${rec.row_count}`} | Filtered Rows: ${rows.length} | Visible Columns: ${exportCols.length} of ${columns.length} | Generated: ${new Date().toISOString()}`,
     8.5,
     false
   );
   pdf.addSpacer(6);
 
-  pdf.addTable({
-    headers: ['Exported Rows', 'Closed', 'Open Backlog', 'On Time SLA', 'Overdue SLA', 'SLA Compliance', 'Avg Elapsed'],
-    rows: [[
-      String(rows.length),
-      String(analytics.closedCount),
-      String(analytics.openCount),
-      String(analytics.onTimeCount),
-      String(analytics.overdueCount),
-      `${analytics.slaCompliancePct}%`,
-      `${analytics.avgElapsedDays} d`,
-    ]],
-    colWidths: Array(7).fill(cw / 7),
-    fontSize: 8,
-    lineHeight: 10,
+  const buildCardPayload = (title, st) => ({
+    title,
+    countText: `${rows.length} rows`,
+    metaText: st?.found ? `${st.populatedCount} populated · ${st.distinctCount} distinct` : 'Column not in workbook',
+    lines: st?.found
+      ? (st.breakdown.length ? st.breakdown.slice(0, 4).map((b) => `${b.name}: ${b.count} (${b.pct}%)`) : ['No values in filtered scope'])
+      : [`Column ${title} not detected`],
   });
-  pdf.addSpacer(10);
 
-  // Export exact visible grid columns & filtered/sorted rows (in 8-column bands)
-  const bandSize = 8;
+  pdf.addHeaderCards([
+    buildCardPayload('Location', hs.location),
+    buildCardPayload('Area', hs.area),
+    buildCardPayload('Status', hs.status),
+    buildCardPayload('Main Work Center', hs.mainWorkCenter),
+  ]);
+
+  if (chartImgs.length) {
+    pdf.addHeading(`Filtered Charts (${rows.length} Matching Rows)`, 10.5, true);
+    pdf.addChartGridJpegs(chartImgs);
+  } else {
+    const trendData = analytics.monthlySeries.length <= 1 && analytics.dailySeries.length ? analytics.dailySeries : analytics.monthlySeries;
+    pdf.addVectorBarPanel(`Period Intake & Closure Trend (${rows.length} Filtered Rows)`, trendData);
+    pdf.addVectorBarPanel(`Main Work Center Breakdown (${rows.length} Filtered Rows)`, analytics.workCenterBars);
+  }
+
+  pdf.newPage();
+
+  // Export exact visible grid columns & filtered/sorted rows (in up to 10-column bands)
+  const bandSize = exportCols.length > 8 ? 10 : Math.max(1, exportCols.length);
   for (let bandIdx = 0; bandIdx < Math.max(1, exportCols.length); bandIdx += bandSize) {
     const bandCols = exportCols.slice(bandIdx, bandIdx + bandSize);
     if (bandIdx > 0) pdf.newPage();
@@ -2489,7 +2951,7 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
       pdf.addHeading('No records match the current filter criteria.', 8.5, false);
       continue;
     }
-    const rowNumW = 36;
+    const rowNumW = 32;
     const dataColW = (cw - rowNumW) / Math.max(1, bandCols.length);
     const colWidths = [rowNumW, ...bandCols.map(() => dataColW)];
     const headers = ['Row #', ...bandCols.map((c) => c.label)];
@@ -2500,16 +2962,20 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
         return v === undefined || v === null || String(v).trim() === '' ? '-' : String(v);
       }),
     ]);
-    pdf.addTable({ headers, rows: tableRows, colWidths, fontSize: 6.4, lineHeight: 7.8 });
+    const useDense = bandCols.length > 8;
+    pdf.addTable({ headers, rows: tableRows, colWidths, fontSize: useDense ? 5.6 : 6.4, lineHeight: useDense ? 6.8 : 7.8 });
   }
 
   const outBuf = pdf.toBuffer();
   const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
   const isSubset = Boolean(filterSummary) || exportCols.length < columns.length;
-  const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
+  const suffix = isSubset ? 'Filtered_Report' : 'Full_Report';
   res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.pdf"`);
   res.type('application/pdf').send(outBuf);
-});
+}
+
+app.get('/api/batches/:id/export/pdf', handleBatchPdfExport);
+app.post('/api/batches/:id/export/pdf', handleBatchPdfExport);
 
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const UPLOAD_TMP_ROOT = path.join(os.tmpdir(), 'lg_uploads');
