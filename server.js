@@ -179,6 +179,19 @@ function getDb() {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS batch_filter_states (
+        batch_id INTEGER PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS saved_filter_presets (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        batch_id INTEGER NOT NULL DEFAULT 0,
+        state_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
   return db;
@@ -1216,58 +1229,235 @@ function cellText(v) {
   return v === null || v === undefined ? '' : String(v).trim();
 }
 
-function applyFiltersAndSort(columns, rows, qObj) {
-  const keys = resolveKeys(columns);
-  const q = String(qObj.q || '').trim().toLowerCase().slice(0, 200);
-  const qTerms = q ? q.split(/\s+/) : [];
-  const qcol = String(qObj.qcol || 'ALL').trim();
-  const qmode = qObj.qmode === 'exact' ? 'exact' : 'contains';
-  let colFilters = {};
-  if (qObj.filters) {
-    try {
-      const parsed = JSON.parse(String(qObj.filters));
-      const valid = new Set(columns.map((c) => c.key));
-      for (const [k, vals] of Object.entries(parsed).slice(0, MAX_FILTER_COLS)) {
-        if (valid.has(k) && Array.isArray(vals) && vals.length) colFilters[k] = new Set(vals.slice(0, MAX_FILTER_VALUES).map(String));
+function parseColFilters(raw, columns) {
+  if (!raw || String(raw).length > 200000) return {};
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const valid = new Set(columns.map((c) => c.key));
+    const out = {};
+    for (const [k, vals] of Object.entries(parsed).slice(0, MAX_FILTER_COLS)) {
+      if (valid.has(k) && Array.isArray(vals) && vals.length) {
+        out[k] = new Set(vals.slice(0, MAX_FILTER_VALUES).map(String));
       }
-    } catch {
-      colFilters = {};
     }
+    return out;
+  } catch {
+    return {};
   }
-  const matched = rows.filter((r) => {
-    const c = r.cells;
-    for (const [fk, allowed] of Object.entries(colFilters)) {
-      const txt = cellText(c[fk]);
-      if (!allowed.has(txt === '' ? BLANK_TOKEN : txt)) return false;
+}
+
+function extractRowYear(cells, keys) {
+  if (keys.notif_date) {
+    const dt = parseFlexibleDate(cells[keys.notif_date]);
+    if (dt) return String(dt.getUTCFullYear());
+  }
+  if (keys.completn_date) {
+    const dt = parseFlexibleDate(cells[keys.completn_date]);
+    if (dt) return String(dt.getUTCFullYear());
+  }
+  if (keys.year && cells[keys.year] !== undefined && cells[keys.year] !== null) {
+    const rawY = String(cells[keys.year]).trim();
+    if (/^(19|20)\d{2}(\.0+)?$/.test(rawY)) return rawY.slice(0, 4);
+  }
+  return null;
+}
+
+function applyFiltersAndSort(columns, rows, qObj = {}) {
+  const keys = resolveKeys(columns);
+  const validCols = new Set(columns.map((c) => c.key));
+  const colLabelsMap = Object.fromEntries(columns.map((c) => [c.key, c.label]));
+  const colMap = Object.fromEntries(columns.map((c) => [c.key, c]));
+
+  const q = String(qObj.q || '').trim().toLowerCase().slice(0, 200);
+  const qTerms = q ? q.split(/\s+/).filter(Boolean) : [];
+  let qcol = String(qObj.qcol || 'ALL').trim();
+  if (qcol !== 'ALL' && !validCols.has(qcol)) qcol = 'ALL';
+  const qmode = String(qObj.qmode || 'contains').trim().toLowerCase() === 'exact' ? 'exact' : 'contains';
+
+  const colFilters = parseColFilters(qObj.filters, columns);
+  const area = String(qObj.area || 'ALL').trim();
+  const workctr = String(qObj.workctr || 'ALL').trim();
+  const priority = String(qObj.priority || 'ALL').trim();
+  const status2 = String(qObj.status2 || 'ALL').trim();
+  const sla = String(qObj.sla || 'ALL').trim();
+  const createdBy = String(qObj.created_by || 'ALL').trim();
+  const yearVal = String(qObj.year || 'ALL').trim();
+
+  const parts = [];
+  if (area !== 'ALL') parts.push(`Area=${area}`);
+  if (workctr !== 'ALL') parts.push(`WorkCtr=${workctr}`);
+  if (priority !== 'ALL') parts.push(`Priority=${priority}`);
+  if (status2 !== 'ALL') parts.push(`Status=${status2}`);
+  if (sla !== 'ALL') parts.push(`SLA=${sla}`);
+  if (createdBy !== 'ALL') parts.push(`CreatedBy=${createdBy}`);
+  if (yearVal && yearVal.toUpperCase() !== 'ALL') parts.push(`Year=${yearVal}`);
+  for (const [fkey, fvals] of Object.entries(colFilters)) {
+    const sortedVals = [...fvals].map((v) => (v === BLANK_TOKEN ? '(Blanks)' : v)).sort();
+    const shown = sortedVals.slice(0, 4).join(', ');
+    const more = sortedVals.length > 4 ? ` +${sortedVals.length - 4}` : '';
+    parts.push(`${colLabelsMap[fkey] || fkey}=[${shown}${more}]`);
+  }
+  if (q) {
+    const scope = qcol === 'ALL' ? '' : ` in ${colLabelsMap[qcol] || qcol}`;
+    parts.push(`Search${qmode === 'exact' ? '(exact)' : ''}="${q}"${scope}`);
+  }
+
+  const hasFilter = parts.length > 0;
+  let matched = rows;
+  if (hasFilter) {
+    matched = rows.filter((r) => {
+      const c = r.cells;
+      if (area !== 'ALL' && keys.area && String(c[keys.area] ?? '') !== area) return false;
+      if (workctr !== 'ALL' && keys.workcenter && String(c[keys.workcenter] ?? '') !== workctr) return false;
+      if (priority !== 'ALL' && keys.priority && String(c[keys.priority] ?? '') !== priority) return false;
+      if (createdBy !== 'ALL' && keys.created_by && String(c[keys.created_by] ?? '') !== createdBy) return false;
+      if (sla !== 'ALL') {
+        const [, isOv, isOn] = classifyOutcome(c, keys);
+        if (sla === '__ON_TIME__') {
+          if (!isOn) return false;
+        } else if (sla === '__OVERDUE__') {
+          if (!isOv) return false;
+        } else if (keys.sla_status && String(c[keys.sla_status] ?? '').toUpperCase() !== sla.toUpperCase()) {
+          return false;
+        }
+      }
+      if (status2 !== 'ALL') {
+        const [isClosed] = classifyOutcome(c, keys);
+        if (status2 === '__OPEN__') {
+          if (isClosed) return false;
+        } else if (status2 === '__CLOSED__') {
+          if (!isClosed) return false;
+        } else if (keys.status2 && String(c[keys.status2] ?? '').toLowerCase() !== status2.toLowerCase()) {
+          return false;
+        }
+      }
+      if (yearVal && yearVal.toUpperCase() !== 'ALL' && extractRowYear(c, keys) !== yearVal) return false;
+      for (const [fk, allowed] of Object.entries(colFilters)) {
+        const txt = cellText(c[fk]);
+        if (!allowed.has(txt === '' ? BLANK_TOKEN : txt)) return false;
+      }
+      if (q) {
+        if (qcol !== 'ALL') {
+          const txt = cellText(c[qcol]).toLowerCase();
+          if (qmode === 'exact' ? txt !== q : !qTerms.every((t) => txt.includes(t))) return false;
+        } else if (qmode === 'exact') {
+          if (!Object.values(c).some((v) => cellText(v).toLowerCase() === q)) return false;
+        } else {
+          const blob = Object.values(c).map((v) => cellText(v)).join(' ').toLowerCase();
+          if (!qTerms.every((t) => blob.includes(t))) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  const sort1 = String(qObj.sort1 || 'ROW_INDEX').trim();
+  const dir1 = String(qObj.dir1 || 'asc').trim().toLowerCase() === 'desc' ? 'desc' : 'asc';
+  const sort2 = String(qObj.sort2 || 'NONE').trim();
+  const dir2 = String(qObj.dir2 || 'asc').trim().toLowerCase() === 'desc' ? 'desc' : 'asc';
+
+  if (sort1 === 'ROW_INDEX' && dir1 === 'asc' && sort2 === 'NONE') {
+    return [matched, parts.join(' · ')];
+  }
+
+  const compareRowsByKey = (a, b, sKey, sDir) => {
+    const desc = sDir === 'desc';
+    if (sKey === 'ROW_INDEX') {
+      const diff = (a.rowIndex || 0) - (b.rowIndex || 0);
+      return desc ? -diff : diff;
     }
-    if (q) {
-      if (qcol !== 'ALL') {
-        const txt = cellText(c[qcol]).toLowerCase();
-        if (qmode === 'exact' ? txt !== q : !qTerms.every((t) => txt.includes(t))) return false;
-      } else {
-        const vals = Object.values(c).map((v) => cellText(v).toLowerCase());
-        if (qmode === 'exact' ? !vals.some((v) => v === q) : !qTerms.every((t) => vals.join(' ').includes(t))) return false;
+    const rawA = a.cells[sKey];
+    const rawB = b.cells[sKey];
+    const emptyA = rawA === null || rawA === undefined || String(rawA).trim() === '';
+    const emptyB = rawB === null || rawB === undefined || String(rawB).trim() === '';
+    if (emptyA && emptyB) return 0;
+    if (emptyA) return 1;
+    if (emptyB) return -1;
+
+    const meta = colMap[sKey];
+    if (meta && meta.isDate) {
+      const dtA = parseFlexibleDate(rawA);
+      const dtB = parseFlexibleDate(rawB);
+      if (dtA && dtB) {
+        const diff = dtA.getTime() - dtB.getTime();
+        if (diff !== 0) return desc ? -diff : diff;
+      } else if (dtA || dtB) {
+        return dtA ? -1 : 1;
       }
     }
-    return true;
+    if ((meta && meta.isNumeric) || typeof rawA === 'number' || typeof rawB === 'number') {
+      const numA = toNum(rawA);
+      const numB = toNum(rawB);
+      if (numA !== null && numB !== null) {
+        if (numA !== numB) return desc ? numB - numA : numA - numB;
+      }
+    }
+    const strA = String(rawA).toLowerCase();
+    const strB = String(rawB).toLowerCase();
+    const cmp = strA < strB ? -1 : strA > strB ? 1 : 0;
+    return desc ? -cmp : cmp;
+  };
+
+  const sortedRows = [...matched].sort((a, b) => {
+    const c1 = compareRowsByKey(a, b, sort1, dir1);
+    if (c1 !== 0) return c1;
+    if (sort2 && sort2 !== 'NONE') {
+      const c2 = compareRowsByKey(a, b, sort2, dir2);
+      if (c2 !== 0) return c2;
+    }
+    return (a.rowIndex || 0) - (b.rowIndex || 0);
   });
-  return [matched, ''];
+
+  const summaryParts = [...parts];
+  if (sort1 !== 'ROW_INDEX' || dir1 !== 'asc') {
+    const label1 = colMap[sort1]?.label || sort1;
+    summaryParts.push(`Sort: ${label1} (${dir1.toUpperCase()})`);
+  }
+  return [sortedRows, summaryParts.join(' · ')];
 }
 
 function buildPivot(rows, rowKey, colKey, keys, rowLabel, colLabel, metricMode = 'count') {
   const isAvg = metricMode !== 'count';
   const metricLabel = metricMode === 'count' ? 'Count' : metricMode === 'avgElapsed' ? 'Avg Elapsed (d)' : 'Avg Request Age (d)';
   if (!rowKey || !rows.length) {
-    return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues: isAvg ? ['Total'] : [], rows: [], colTotals: {}, grandTotal: 0 };
+    return {
+      rowLabel,
+      colLabel,
+      metricLabel,
+      isAverageMetric: isAvg,
+      colValues: isAvg ? ['Total'] : [],
+      rows: [],
+      colTotals: {},
+      grandTotal: 0,
+    };
   }
   const colFreq = new Map();
+  const colMetricSum = new Map();
+  const colMetricCnt = new Map();
   const grouped = new Map();
+  let grandMSum = 0;
+  let grandMCnt = 0;
+
   for (const r of rows) {
     const cells = r.cells;
     const rv = String(cells[rowKey] || '(Blank)').trim() || '(Blank)';
-    const cv = colKey ? String(cells[colKey] || '(Blank)').trim() || '(Blank)' : 'Total';
+    const cvRaw = colKey ? String(cells[colKey] || '').trim() : 'Total';
+    const cv = colKey ? cvRaw || '(Blank)' : 'Total';
     colFreq.set(cv, (colFreq.get(cv) || 0) + 1);
-    if (!grouped.has(rv)) grouped.set(rv, { counts: {}, total: 0, overdue: 0, elSum: 0, elCnt: 0 });
+    if (!grouped.has(rv)) {
+      grouped.set(rv, {
+        counts: {},
+        mSum: {},
+        mCnt: {},
+        rowMSum: 0,
+        rowMCnt: 0,
+        total: 0,
+        overdue: 0,
+        elSum: 0,
+        elCnt: 0,
+      });
+    }
     const g = grouped.get(rv);
     g.counts[cv] = (g.counts[cv] || 0) + 1;
     g.total += 1;
@@ -1278,29 +1468,94 @@ function buildPivot(rows, rowKey, colKey, keys, rowLabel, colLabel, metricMode =
       g.elSum += el;
       g.elCnt += 1;
     }
+    const ageVal = keys.request_age ? toNum(cells[keys.request_age]) : null;
+    const mVal = metricMode === 'avgElapsed' ? el : metricMode === 'avgAge' ? ageVal : 1.0;
+    if (mVal !== null) {
+      g.mSum[cv] = (g.mSum[cv] || 0) + mVal;
+      g.mCnt[cv] = (g.mCnt[cv] || 0) + 1;
+      g.rowMSum += mVal;
+      g.rowMCnt += 1;
+      colMetricSum.set(cv, (colMetricSum.get(cv) || 0) + mVal);
+      colMetricCnt.set(cv, (colMetricCnt.get(cv) || 0) + 1);
+      grandMSum += mVal;
+      grandMCnt += 1;
+    }
   }
-  const sortedCols = [...colFreq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k]) => k).slice(0, 8);
-  const colTotals = Object.fromEntries(sortedCols.map((c) => [c, 0]));
-  const pivotRows = [...grouped.entries()]
-    .sort((a, b) => b[1].total - a[1].total)
-    .slice(0, 40)
-    .map(([rv, g]) => {
-      const rowCells = {};
-      for (const cv of sortedCols) {
+
+  const sortedCols = [...colFreq.entries()]
+    .sort((a, b) => (a[0] === '(Blank)' ? 1 : 0) - (b[0] === '(Blank)' ? 1 : 0) || b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([k]) => k);
+  const topCols = sortedCols.length > 8 ? sortedCols.slice(0, 7) : sortedCols;
+  const hasOtherCols = sortedCols.length > 8;
+  const colValues = hasOtherCols ? [...topCols, 'Other Columns'] : topCols;
+  const overflowCols = hasOtherCols ? sortedCols.slice(7) : [];
+
+  const sortedGroups = [...grouped.entries()].sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0]));
+  let topGroups = sortedGroups;
+  if (sortedGroups.length > 40) {
+    topGroups = sortedGroups.slice(0, 39);
+    const otherG = { counts: {}, mSum: {}, mCnt: {}, rowMSum: 0, rowMCnt: 0, total: 0, overdue: 0, elSum: 0, elCnt: 0 };
+    for (const [, g] of sortedGroups.slice(39)) {
+      otherG.total += g.total;
+      otherG.overdue += g.overdue;
+      otherG.elSum += g.elSum;
+      otherG.elCnt += g.elCnt;
+      otherG.rowMSum += g.rowMSum;
+      otherG.rowMCnt += g.rowMCnt;
+      for (const [ck, cnt] of Object.entries(g.counts)) otherG.counts[ck] = (otherG.counts[ck] || 0) + cnt;
+      for (const [ck, ms] of Object.entries(g.mSum)) otherG.mSum[ck] = (otherG.mSum[ck] || 0) + ms;
+      for (const [ck, mc] of Object.entries(g.mCnt)) otherG.mCnt[ck] = (otherG.mCnt[ck] || 0) + mc;
+    }
+    topGroups.push([`Other (${sortedGroups.length - 39} groups)`, otherG]);
+  }
+
+  const grandTotal = isAvg ? (grandMCnt ? Math.round((grandMSum / grandMCnt) * 10) / 10 : 0) : rows.length;
+  const colTotals = Object.fromEntries(colValues.map((cv) => [cv, 0]));
+  const pivotRows = topGroups.map(([rv, g]) => {
+    const rowCells = {};
+    for (const cv of colValues) {
+      if (cv === 'Other Columns') {
+        if (isAvg) {
+          const ms = overflowCols.reduce((acc, oc) => acc + (g.mSum[oc] || 0), 0);
+          const mc = overflowCols.reduce((acc, oc) => acc + (g.mCnt[oc] || 0), 0);
+          rowCells[cv] = mc ? Math.round((ms / mc) * 10) / 10 : 0;
+        } else {
+          rowCells[cv] = overflowCols.reduce((acc, oc) => acc + (g.counts[oc] || 0), 0);
+          colTotals[cv] += rowCells[cv];
+        }
+      } else if (isAvg) {
+        const mc = g.mCnt[cv] || 0;
+        rowCells[cv] = mc ? Math.round(((g.mSum[cv] || 0) / mc) * 10) / 10 : 0;
+      } else {
         rowCells[cv] = g.counts[cv] || 0;
         colTotals[cv] += rowCells[cv];
       }
-      return {
-        rowValue: rv,
-        cells: rowCells,
-        total: g.total,
-        sharePct: rows.length ? Math.round((g.total / rows.length) * 1000) / 10 : 0,
-        overdueCount: g.overdue,
-        overdueRate: g.total ? Math.round((g.overdue / g.total) * 1000) / 10 : 0,
-        avgElapsed: g.elCnt ? Math.round((g.elSum / g.elCnt) * 10) / 10 : 0,
-      };
-    });
-  return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues: sortedCols, rows: pivotRows, colTotals, grandTotal: rows.length };
+    }
+    const rowTotalVal = isAvg ? (g.rowMCnt ? Math.round((g.rowMSum / g.rowMCnt) * 10) / 10 : 0) : g.total;
+    return {
+      rowValue: rv,
+      cells: rowCells,
+      total: rowTotalVal,
+      sharePct: rows.length ? Math.round((g.total / rows.length) * 1000) / 10 : 0,
+      overdueCount: g.overdue,
+      overdueRate: g.total ? Math.round((g.overdue / g.total) * 1000) / 10 : 0,
+      avgElapsed: g.elCnt ? Math.round((g.elSum / g.elCnt) * 10) / 10 : 0,
+    };
+  });
+
+  if (isAvg) {
+    for (const cv of colValues) {
+      if (cv === 'Other Columns') {
+        const ms = overflowCols.reduce((acc, oc) => acc + (colMetricSum.get(oc) || 0), 0);
+        const mc = overflowCols.reduce((acc, oc) => acc + (colMetricCnt.get(oc) || 0), 0);
+        colTotals[cv] = mc ? Math.round((ms / mc) * 10) / 10 : 0;
+      } else {
+        const mc = colMetricCnt.get(cv) || 0;
+        colTotals[cv] = mc ? Math.round(((colMetricSum.get(cv) || 0) / mc) * 10) / 10 : 0;
+      }
+    }
+  }
+  return { rowLabel, colLabel, metricLabel, isAverageMetric: isAvg, colValues, rows: pivotRows, colTotals, grandTotal };
 }
 
 function extractRowDate(cells, keys) {
@@ -1320,24 +1575,14 @@ function computeAnalytics(columns, allRows, yearFilter = 'ALL', totalWorkbookRow
   const keys = resolveKeys(columns);
   const yearSet = new Set();
   for (const r of allRows) {
-    const dt = extractRowDate(r.cells, keys);
-    if (dt) {
-      yearSet.add(String(dt.getUTCFullYear()));
-    } else if (keys.year && r.cells[keys.year]) {
-      const yStr = String(r.cells[keys.year]).trim();
-      if (/^(19|20)\d{2}$/.test(yStr)) yearSet.add(yStr);
-    }
+    const yr = extractRowYear(r.cells, keys);
+    if (yr) yearSet.add(yr);
   }
   const availableYears = [...yearSet].sort((a, b) => b.localeCompare(a));
 
   const rows = yearFilter === 'ALL'
     ? allRows
-    : allRows.filter((r) => {
-        const dt = extractRowDate(r.cells, keys);
-        if (dt) return String(dt.getUTCFullYear()) === yearFilter;
-        if (keys.year && r.cells[keys.year]) return String(r.cells[keys.year]).trim() === yearFilter;
-        return false;
-      });
+    : allRows.filter((r) => extractRowYear(r.cells, keys) === yearFilter);
 
   let closedCount = 0;
   let overdueCount = 0;
@@ -1726,7 +1971,9 @@ app.post('/api/batches/:id/confirm', (req, res) => {
 app.delete('/api/batches/:id', (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
-  getDb().prepare('DELETE FROM report_batches WHERE id = ?').run(id);
+  const d = getDb();
+  d.prepare('DELETE FROM report_batches WHERE id = ?').run(id);
+  d.prepare('DELETE FROM batch_filter_states WHERE batch_id = ?').run(id);
   res.json({ deleted: id });
 });
 
@@ -1739,7 +1986,7 @@ app.get('/api/batches/:id/rows', (req, res) => {
   const columns = JSON.parse(rec.columns_json);
   const category = String(req.query.category || 'all').trim().toLowerCase();
   const page = Math.max(1, Number(req.query.page || 1));
-  const pageSize = Math.min(2000, Math.max(50, Number(req.query.page_size || 500)));
+  const pageSize = minMax(50, 2000, Number(req.query.page_size || 500));
   const [filtered, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
   const start = (page - 1) * pageSize;
   const visibleCols = category === 'all' ? columns : columns.filter((c) => c.category === category);
@@ -1758,6 +2005,10 @@ app.get('/api/batches/:id/rows', (req, res) => {
   });
 });
 
+function minMax(min, max, val) {
+  return Math.min(max, Math.max(min, Number.isFinite(val) ? val : min));
+}
+
 app.get('/api/batches/:id/category-values', (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
@@ -1767,13 +2018,24 @@ app.get('/api/batches/:id/category-values', (req, res) => {
   const key = String(req.query.key || '').trim();
   const col = columns.find((c) => c.key === key);
   if (!col) return res.status(400).json({ error: 'Unknown column' });
-  const rows = deserializeRows(rec);
+
+  const otherFilters = parseColFilters(req.query.filters, columns);
+  delete otherFilters[key];
+  const serializedOther = Object.keys(otherFilters).length
+    ? JSON.stringify(Object.fromEntries(Object.entries(otherFilters).map(([k, s]) => [k, [...s].sort()])))
+    : '';
+  const args = { ...req.query, filters: serializedOther, sort1: 'ROW_INDEX', dir1: 'asc', sort2: 'NONE' };
+  const [rows] = applyFiltersAndSort(columns, deserializeRows(rec), args);
+
   const counts = new Map();
   for (const r of rows) {
-    const t = cellText(r.cells[key]) || BLANK_TOKEN;
-    counts.set(t, (counts.get(t) || 0) + 1);
+    const txt = cellText(r.cells[key]);
+    const token = txt === '' ? BLANK_TOKEN : txt;
+    counts.set(token, (counts.get(token) || 0) + 1);
   }
-  const ordered = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 300);
+  const ordered = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].toLowerCase().localeCompare(b[0].toLowerCase()))
+    .slice(0, 300);
   res.json({
     key,
     label: col.label,
@@ -1791,7 +2053,7 @@ app.get('/api/batches/:id/analytics', (req, res) => {
   if (!rec) return res.status(404).json({ error: 'Batch not found' });
   const columns = JSON.parse(rec.columns_json);
   const allRows = deserializeRows(rec);
-  const [filtered] = applyFiltersAndSort(columns, allRows, req.query);
+  const [filtered] = applyFiltersAndSort(columns, allRows, { ...req.query, year: 'ALL' });
   res.json(computeAnalytics(columns, filtered, String(req.query.year || 'ALL'), allRows.length));
 });
 
@@ -1801,13 +2063,155 @@ app.get('/api/batches/:id/custom-pivot', (req, res) => {
   const rec = getDb().prepare('SELECT * FROM report_batches WHERE id = ?').get(id);
   if (!rec) return res.status(404).json({ error: 'Batch not found' });
   const columns = JSON.parse(rec.columns_json);
-  const rows = deserializeRows(rec);
+  const allRows = deserializeRows(rec);
+  const [rows] = applyFiltersAndSort(columns, allRows, req.query);
   const keys = resolveKeys(columns);
   const rowKey = String(req.query.rowKey || columns[0]?.key || '');
   const colKey = String(req.query.colKey || columns[1]?.key || '');
   const labels = Object.fromEntries(columns.map((c) => [c.key, c.label]));
   res.json(buildPivot(rows, rowKey, colKey, keys, labels[rowKey] || rowKey, labels[colKey] || colKey, String(req.query.metric || 'count')));
 });
+
+function sanitizeFilterStatePayload(rawState) {
+  const raw = rawState && typeof rawState === 'object' ? rawState : {};
+  const cleanFilters = {};
+  if (raw.filters && typeof raw.filters === 'object' && !Array.isArray(raw.filters)) {
+    for (const [k, vals] of Object.entries(raw.filters).slice(0, MAX_FILTER_COLS)) {
+      if (typeof k === 'string' && Array.isArray(vals) && vals.length) {
+        cleanFilters[k.slice(0, 120)] = vals.slice(0, MAX_FILTER_VALUES).map((v) => String(v).slice(0, 500));
+      }
+    }
+  }
+  const cleanSort = [];
+  if (Array.isArray(raw.sort)) {
+    for (const s of raw.sort.slice(0, 2)) {
+      if (s && typeof s === 'object' && s.key) {
+        cleanSort.push({ key: String(s.key).slice(0, 120), dir: String(s.dir || 'asc').toLowerCase() === 'desc' ? 'desc' : 'asc' });
+      }
+    }
+  }
+  let cleanVisibleCols = null;
+  if (Array.isArray(raw.visibleCols)) {
+    const seenVis = new Set();
+    cleanVisibleCols = [];
+    for (const c of raw.visibleCols.slice(0, 200)) {
+      const k = String(c || '').trim().slice(0, 120);
+      if (k && !seenVis.has(k)) {
+        seenVis.add(k);
+        cleanVisibleCols.push(k);
+      }
+    }
+  }
+  return {
+    filters: cleanFilters,
+    sort: cleanSort,
+    group: String(raw.group || 'all').slice(0, 80),
+    scope: String(raw.scope || 'ALL').slice(0, 120),
+    exact: Boolean(raw.exact),
+    q: String(raw.q || '').slice(0, 200),
+    year: String(raw.year || 'ALL').slice(0, 16),
+    visibleCols: cleanVisibleCols,
+  };
+}
+
+app.get('/api/batches/:id/filter-state', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const d = getDb();
+  const rec = d.prepare('SELECT id FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const row = d.prepare('SELECT state_json, updated_at FROM batch_filter_states WHERE batch_id = ?').get(id);
+  if (!row) return res.json({ batchId: id, state: null });
+  let parsed = null;
+  try {
+    parsed = JSON.parse(row.state_json);
+  } catch {
+    parsed = null;
+  }
+  res.json({ batchId: id, state: parsed, updatedAt: row.updated_at });
+});
+
+app.post('/api/batches/:id/filter-state', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  const d = getDb();
+  const rec = d.prepare('SELECT id FROM report_batches WHERE id = ?').get(id);
+  if (!rec) return res.status(404).json({ error: 'Batch not found' });
+  const body = req.body || {};
+  const stateObj = sanitizeFilterStatePayload(body.state !== undefined ? body.state : body);
+  const now = new Date().toISOString();
+  d.prepare(`
+    INSERT INTO batch_filter_states (batch_id, state_json, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(batch_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at
+  `).run(id, JSON.stringify(stateObj), now);
+  res.json({ batchId: id, state: stateObj, updatedAt: now });
+});
+
+app.delete('/api/batches/:id/filter-state', (req, res) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid batch ID' });
+  getDb().prepare('DELETE FROM batch_filter_states WHERE batch_id = ?').run(id);
+  res.json({ batchId: id, cleared: true });
+});
+
+app.get('/api/filter-presets', (req, res) => {
+  const rows = getDb().prepare('SELECT id, name, batch_id, state_json, created_at, updated_at FROM saved_filter_presets ORDER BY updated_at DESC').all();
+  res.json(
+    rows.map((r) => {
+      let st = sanitizeFilterStatePayload({});
+      try {
+        st = JSON.parse(r.state_json);
+      } catch {
+        // fallback empty state
+      }
+      return { id: r.id, name: r.name, batchId: r.batch_id, state: st, createdAt: r.created_at, updatedAt: r.updated_at };
+    }),
+  );
+});
+
+app.post('/api/filter-presets', (req, res) => {
+  const body = req.body || {};
+  const name = String(body.name || '').trim().slice(0, 100);
+  if (!name) return res.status(400).json({ error: 'Please provide a name for this filter preset.' });
+  const id = String(body.id || '').trim() || `flt_${crypto.randomBytes(6).toString('hex')}`;
+  const batchId = Number(body.batchId || 0) || 0;
+  const stateObj = sanitizeFilterStatePayload(body.state || {});
+  const now = new Date().toISOString();
+  const d = getDb();
+  const existing = d.prepare('SELECT created_at FROM saved_filter_presets WHERE id = ?').get(id);
+  const createdAt = existing ? existing.created_at : now;
+  d.prepare(`
+    INSERT INTO saved_filter_presets (id, name, batch_id, state_json, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET name = excluded.name, batch_id = excluded.batch_id, state_json = excluded.state_json, updated_at = excluded.updated_at
+  `).run(id, name, batchId, JSON.stringify(stateObj), createdAt, now);
+  res.status(201).json({ id, name, batchId, state: stateObj, createdAt, updatedAt: now });
+});
+
+app.delete('/api/filter-presets/:presetId', (req, res) => {
+  const presetId = String(req.params.presetId || '').trim();
+  getDb().prepare('DELETE FROM saved_filter_presets WHERE id = ?').run(presetId);
+  res.json({ deleted: presetId });
+});
+
+function resolveExportColumns(columns, query) {
+  const rawCols = String(query?.cols || '').trim();
+  if (rawCols) {
+    const wanted = rawCols.split(',').map((s) => s.trim()).filter(Boolean);
+    if (wanted.length) {
+      const wantedSet = new Set(wanted);
+      const matched = columns.filter((c) => wantedSet.has(c.key));
+      if (matched.length) return matched;
+    }
+  }
+  const category = String(query?.category || 'all').trim();
+  if (category && category !== 'all') {
+    const catCols = columns.filter((c) => c.category === category);
+    if (catCols.length) return catCols;
+  }
+  return columns;
+}
 
 app.get('/api/batches/:id/export/excel', (req, res) => {
   const id = parsePositiveInt(req.params.id);
@@ -1816,13 +2220,15 @@ app.get('/api/batches/:id/export/excel', (req, res) => {
   if (!rec) return res.status(404).json({ error: 'Batch not found' });
   const columns = JSON.parse(rec.columns_json);
   const [rows, filterSummary] = applyFiltersAndSort(columns, deserializeRows(rec), req.query);
+  const exportCols = resolveExportColumns(columns, req.query);
   const wb = XLSX.utils.book_new();
-  const dataRows = [columns.map((c) => c.label), ...rows.map((r) => columns.map((c) => r.cells[c.key] ?? ''))];
+  const dataRows = [exportCols.map((c) => c.label), ...rows.map((r) => exportCols.map((c) => r.cells[c.key] ?? ''))];
   const ws = XLSX.utils.aoa_to_sheet(dataRows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Raw Data');
+  XLSX.utils.book_append_sheet(wb, ws, 'Grid View');
   const out = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
-  const suffix = filterSummary ? 'Filtered_Report' : 'Report';
+  const isSubset = Boolean(filterSummary) || exportCols.length < columns.length;
+  const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
   res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.xlsx"`);
   res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(out);
 });
@@ -2019,13 +2425,14 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
   const columns = JSON.parse(rec.columns_json);
   const allRows = deserializeRows(rec);
   const [rows, filterSummary] = applyFiltersAndSort(columns, allRows, req.query);
+  const exportCols = resolveExportColumns(columns, req.query);
   const analytics = computeAnalytics(columns, rows, 'ALL');
 
   const pdf = createLandscapePdfDoc();
   const cw = pdf.contentWidth;
   pdf.addHeading(`LedgerGrid Operations Report - ${rec.file_name}`, 14, true);
   pdf.addHeading(
-    `Sheet: ${rec.sheet_name} | ${filterSummary ? `Scope: ${filterSummary}` : `Total Items: ${rec.row_count}`} | Exported Rows: ${rows.length} | Columns: ${columns.length} | Generated: ${new Date().toISOString()}`,
+    `Sheet: ${rec.sheet_name} | ${filterSummary ? `Scope: ${filterSummary}` : `Total Items: ${rec.row_count}`} | Exported Rows: ${rows.length} | Visible Columns: ${exportCols.length} of ${columns.length} | Generated: ${new Date().toISOString()}`,
     8.5,
     false
   );
@@ -2048,54 +2455,13 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
   });
   pdf.addSpacer(10);
 
-  const pivots = [
-    ['Pivot Summary - Main WorkCtr x SLA Status', analytics.workCenterPivot],
-    ['Pivot Summary - Priority x SLA Status', analytics.prioritySlaPivot],
-    ['Pivot Summary - Priority x Ageing', analytics.priorityAgeingPivot],
-    ['Pivot Summary - Planner Group x Coding', analytics.plannerCodingPivot],
-  ];
-  for (const [title, pv] of pivots) {
-    if (!pv || !pv.rows || !pv.rows.length) continue;
-    pdf.addHeading(title, 10, true);
-    const hdrs = [pv.rowLabel, ...pv.colValues, 'Row Total', '% of Total', 'Overdue %'];
-    const colW = [140, ...pv.colValues.map(() => (cw - 310) / Math.max(1, pv.colValues.length)), 58, 56, 56];
-    const pRows = pv.rows.map((pr) => [
-      pr.rowValue,
-      ...pv.colValues.map((cv) => String(pr.cells[cv] || 0)),
-      String(pr.total),
-      `${pr.sharePct}%`,
-      `${pr.overdueRate}%`,
-    ]);
-    pRows.push(['Grand Total', ...pv.colValues.map((cv) => String(pv.colTotals[cv] || 0)), String(pv.grandTotal), '100.0%', '-']);
-    pdf.addTable({ headers: hdrs, rows: pRows, colWidths: colW, fontSize: 7.2, lineHeight: 9 });
-    pdf.addSpacer(8);
-  }
-
-  if (analytics.monthlySeries && analytics.monthlySeries.length) {
-    pdf.addHeading('Monthly Intake, Closure & SLA Trend', 10, true);
-    pdf.addTable({
-      headers: ['Month', 'Total Intake', 'Closed', 'On Time SLA', 'Overdue SLA', 'SLA Compliance %'],
-      rows: analytics.monthlySeries.map((m) => [
-        m.label || m.key,
-        String(m.total || 0),
-        String(m.closed || 0),
-        String(m.onTime || 0),
-        String(m.overdue || 0),
-        `${m.slaCompliancePct || 0}%`,
-      ]),
-      colWidths: Array(6).fill(cw / 6),
-      fontSize: 7.2,
-      lineHeight: 9,
-    });
-  }
-
-  // Export 100% of columns (in 8-column bands) and 100% of rows with zero truncation
+  // Export exact visible grid columns & filtered/sorted rows (in 8-column bands)
   const bandSize = 8;
-  for (let bandIdx = 0; bandIdx < Math.max(1, columns.length); bandIdx += bandSize) {
-    const bandCols = columns.slice(bandIdx, bandIdx + bandSize);
-    pdf.newPage();
+  for (let bandIdx = 0; bandIdx < Math.max(1, exportCols.length); bandIdx += bandSize) {
+    const bandCols = exportCols.slice(bandIdx, bandIdx + bandSize);
+    if (bandIdx > 0) pdf.newPage();
     pdf.addHeading(
-      `Complete Records - Columns ${bandIdx + 1}-${Math.min(columns.length, bandIdx + bandCols.length)} of ${columns.length} (${rows.length} Rows)`,
+      `Grid Records - Columns ${bandIdx + 1}-${Math.min(exportCols.length, bandIdx + bandCols.length)} of ${exportCols.length} (${rows.length} Rows)`,
       10,
       true
     );
@@ -2106,7 +2472,7 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
     const rowNumW = 36;
     const dataColW = (cw - rowNumW) / Math.max(1, bandCols.length);
     const colWidths = [rowNumW, ...bandCols.map(() => dataColW)];
-    const headers = ['#', ...bandCols.map((c) => c.label)];
+    const headers = ['Row #', ...bandCols.map((c) => c.label)];
     const tableRows = rows.map((r, idx) => [
       String(r.rowIndex ?? r.rowNumber ?? idx + 1),
       ...bandCols.map((c) => {
@@ -2119,7 +2485,8 @@ app.get('/api/batches/:id/export/pdf', (req, res) => {
 
   const outBuf = pdf.toBuffer();
   const base = path.parse(rec.file_name).name.replace(/[^\w.-]+/g, '_');
-  const suffix = filterSummary ? 'Filtered_Report' : 'Monthly_Report';
+  const isSubset = Boolean(filterSummary) || exportCols.length < columns.length;
+  const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
   res.setHeader('Content-Disposition', `attachment; filename="${base}_${suffix}.pdf"`);
   res.type('application/pdf').send(outBuf);
 });

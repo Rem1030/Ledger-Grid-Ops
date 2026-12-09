@@ -546,6 +546,27 @@ def _do_init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS batch_filter_states (
+                batch_id INTEGER PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS saved_filter_presets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                batch_id INTEGER NOT NULL DEFAULT 0,
+                state_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(report_batches)").fetchall()}
         if "rows_blob" not in cols:
             conn.execute("ALTER TABLE report_batches ADD COLUMN rows_blob BLOB")
@@ -1295,36 +1316,36 @@ def build_pivot(
     }
 
 
+def extract_row_year(cells: dict, keys: dict):
+    if keys.get("notif_date"):
+        dt = parse_flexible_date(cells.get(keys["notif_date"]))
+        if dt:
+            return str(dt.year)
+    if keys.get("completn_date"):
+        dt = parse_flexible_date(cells.get(keys["completn_date"]))
+        if dt:
+            return str(dt.year)
+    if keys.get("year") and cells.get(keys["year"]) is not None:
+        raw_y = str(cells.get(keys["year"])).strip()
+        if re.match(r"^(19|20)\d{2}(\.0+)?$", raw_y):
+            return raw_y[:4]
+    return None
+
+
 def compute_analytics_from_data(columns: list, all_rows: list, year_filter: str = "ALL") -> dict:
     keys = resolve_keys(columns)
 
     years = set()
     for r in all_rows:
-        yr = None
-        if keys["notif_date"]:
-            dt = parse_flexible_date(r["cells"].get(keys["notif_date"]))
-            if dt:
-                yr = str(dt.year)
-        if not yr and keys["year"] and r["cells"].get(keys["year"]):
-            yr = str(r["cells"][keys["year"]]).strip()
-        if yr and re.match(r"^\d{4}$", yr):
+        yr = extract_row_year(r["cells"], keys)
+        if yr:
             years.add(yr)
     available_years = sorted(years, reverse=True)
 
     if year_filter == "ALL":
         rows = all_rows
     else:
-        rows = []
-        for r in all_rows:
-            matched_yr = None
-            if keys["notif_date"]:
-                dt = parse_flexible_date(r["cells"].get(keys["notif_date"]))
-                if dt:
-                    matched_yr = str(dt.year)
-            if not matched_yr and keys["year"] and r["cells"].get(keys["year"]):
-                matched_yr = str(r["cells"][keys["year"]]).strip()
-            if matched_yr == year_filter:
-                rows.append(r)
+        rows = [r for r in all_rows if extract_row_year(r["cells"], keys) == year_filter]
 
     closed_cnt = 0
     overdue_cnt = 0
@@ -1641,6 +1662,7 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
     status2 = (args.get("status2") or "ALL").strip()
     sla = (args.get("sla") or "ALL").strip()
     created_by = (args.get("created_by") or "ALL").strip()
+    year_val = (args.get("year") or "ALL").strip()
 
     parts = []
     if area != "ALL":
@@ -1655,6 +1677,8 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
         parts.append(f"SLA={sla}")
     if created_by != "ALL":
         parts.append(f"CreatedBy={created_by}")
+    if year_val and year_val.upper() != "ALL":
+        parts.append(f"Year={year_val}")
     for fkey, fvals in col_filters.items():
         shown = ", ".join(sorted(("(Blanks)" if v == BLANK_TOKEN else v) for v in fvals)[:4])
         more = f" +{len(fvals) - 4}" if len(fvals) > 4 else ""
@@ -1696,6 +1720,8 @@ def apply_filters_and_sort(columns: list, rows: list, args) -> tuple[list, str]:
                         continue
                 elif keys["status2"] and str(cells.get(keys["status2"]) or "").lower() != status2.lower():
                     continue
+            if year_val and year_val.upper() != "ALL" and extract_row_year(cells, keys) != year_val:
+                continue
             if col_filters and not row_matches_col_filters(cells, col_filters):
                 continue
             if q and not row_matches_search(cells, q_terms, q, qcol, qmode):
@@ -3056,6 +3082,7 @@ def api_delete_batch(batch_id: int):
     init_db()
     with get_db() as conn:
         conn.execute("DELETE FROM report_batches WHERE id = ?", (batch_id,))
+        conn.execute("DELETE FROM batch_filter_states WHERE batch_id = ?", (batch_id,))
     return jsonify({"deleted": batch_id})
 
 
@@ -3150,7 +3177,9 @@ def api_batch_analytics(batch_id: int):
     year_filter = (request.args.get("year") or "ALL").strip()
     columns = json.loads(rec["columns_json"])
     all_rows = deserialize_rows(rec)
-    filtered_rows, _ = apply_filters_and_sort(columns, all_rows, request.args)
+    non_year_args = request.args.to_dict()
+    non_year_args["year"] = "ALL"
+    filtered_rows, _ = apply_filters_and_sort(columns, all_rows, non_year_args)
     return jsonify(compute_analytics_from_data(columns, filtered_rows, year_filter=year_filter))
 
 
@@ -3341,7 +3370,8 @@ def api_custom_pivot(batch_id: int):
         return jsonify({"error": "Batch not found"}), 404
 
     columns = json.loads(rec["columns_json"])
-    rows = deserialize_rows(rec)
+    all_rows = deserialize_rows(rec)
+    rows, _ = apply_filters_and_sort(columns, all_rows, request.args)
     keys = resolve_keys(columns)
     row_key = request.args.get("rowKey") or (columns[0]["key"] if columns else "")
     col_key = request.args.get("colKey") or (columns[1]["key"] if len(columns) > 1 else "")
@@ -3358,6 +3388,145 @@ def api_custom_pivot(batch_id: int):
             metric_mode=metric,
         )
     )
+
+
+def _sanitize_filter_state_payload(raw_state) -> dict:
+    if not isinstance(raw_state, dict):
+        raw_state = {}
+    clean_filters = {}
+    raw_filters = raw_state.get("filters")
+    if isinstance(raw_filters, dict):
+        for k, vals in list(raw_filters.items())[:MAX_FILTER_COLS]:
+            if isinstance(k, str) and isinstance(vals, list) and vals:
+                clean_filters[k[:120]] = [str(v)[:500] for v in vals[:MAX_FILTER_VALUES]]
+    clean_sort = []
+    raw_sort = raw_state.get("sort")
+    if isinstance(raw_sort, list):
+        for s in raw_sort[:2]:
+            if isinstance(s, dict) and s.get("key"):
+                d = "desc" if str(s.get("dir", "asc")).lower() == "desc" else "asc"
+                clean_sort.append({"key": str(s["key"])[:120], "dir": d})
+    clean_visible_cols = None
+    raw_vis = raw_state.get("visibleCols")
+    if isinstance(raw_vis, list):
+        seen_vis = set()
+        clean_visible_cols = []
+        for c in raw_vis[:200]:
+            k = str(c or "").strip()[:120]
+            if k and k not in seen_vis:
+                seen_vis.add(k)
+                clean_visible_cols.append(k)
+    return {
+        "filters": clean_filters,
+        "sort": clean_sort,
+        "group": str(raw_state.get("group") or "all")[:80],
+        "scope": str(raw_state.get("scope") or "ALL")[:120],
+        "exact": bool(raw_state.get("exact", False)),
+        "q": str(raw_state.get("q") or "")[:200],
+        "year": str(raw_state.get("year") or "ALL")[:16],
+        "visibleCols": clean_visible_cols,
+    }
+
+
+@app.route("/api/batches/<int:batch_id>/filter-state", methods=["GET", "POST", "DELETE"])
+def api_batch_filter_state(batch_id: int):
+    init_db()
+    with get_db() as conn:
+        rec = conn.execute("SELECT id FROM report_batches WHERE id = ?", (batch_id,)).fetchone()
+        if not rec:
+            return jsonify({"error": "Batch not found"}), 404
+        if request.method == "GET":
+            row = conn.execute("SELECT state_json, updated_at FROM batch_filter_states WHERE batch_id = ?", (batch_id,)).fetchone()
+            if not row:
+                return jsonify({"batchId": batch_id, "state": None})
+            try:
+                parsed = json.loads(row["state_json"])
+            except Exception:
+                parsed = None
+            return jsonify({"batchId": batch_id, "state": parsed, "updatedAt": row["updated_at"]})
+        if request.method == "DELETE":
+            conn.execute("DELETE FROM batch_filter_states WHERE batch_id = ?", (batch_id,))
+            return jsonify({"batchId": batch_id, "cleared": True})
+
+        body = request.get_json(silent=True) or {}
+        state_obj = _sanitize_filter_state_payload(body.get("state", body))
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO batch_filter_states (batch_id, state_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(batch_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at
+            """,
+            (batch_id, json.dumps(state_obj), now),
+        )
+        return jsonify({"batchId": batch_id, "state": state_obj, "updatedAt": now})
+
+
+@app.route("/api/filter-presets", methods=["GET", "POST"])
+def api_filter_presets():
+    init_db()
+    with get_db() as conn:
+        if request.method == "GET":
+            rows = conn.execute(
+                "SELECT id, name, batch_id, state_json, created_at, updated_at FROM saved_filter_presets ORDER BY updated_at DESC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    st = json.loads(r["state_json"])
+                except Exception:
+                    st = _sanitize_filter_state_payload({})
+                out.append(
+                    {
+                        "id": r["id"],
+                        "name": r["name"],
+                        "batchId": r["batch_id"],
+                        "state": st,
+                        "createdAt": r["created_at"],
+                        "updatedAt": r["updated_at"],
+                    }
+                )
+            return jsonify(out)
+
+        body = request.get_json(silent=True) or {}
+        name = str(body.get("name") or "").strip()[:100]
+        if not name:
+            return jsonify({"error": "Please provide a name for this filter preset."}), 400
+        preset_id = str(body.get("id") or "").strip() or f"flt_{secrets.token_hex(6)}"
+        batch_id = int(body.get("batchId") or 0)
+        state_obj = _sanitize_filter_state_payload(body.get("state") or {})
+        now = datetime.now(timezone.utc).isoformat()
+        existing = conn.execute("SELECT created_at FROM saved_filter_presets WHERE id = ?", (preset_id,)).fetchone()
+        created_at = existing["created_at"] if existing else now
+        conn.execute(
+            """
+            INSERT INTO saved_filter_presets (id, name, batch_id, state_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, batch_id = excluded.batch_id, state_json = excluded.state_json, updated_at = excluded.updated_at
+            """,
+            (preset_id, name, batch_id, json.dumps(state_obj), created_at, now),
+        )
+        return (
+            jsonify(
+                {
+                    "id": preset_id,
+                    "name": name,
+                    "batchId": batch_id,
+                    "state": state_obj,
+                    "createdAt": created_at,
+                    "updatedAt": now,
+                }
+            ),
+            201,
+        )
+
+
+@app.route("/api/filter-presets/<preset_id>", methods=["DELETE"])
+def api_delete_filter_preset(preset_id: str):
+    init_db()
+    with get_db() as conn:
+        conn.execute("DELETE FROM saved_filter_presets WHERE id = ?", (preset_id,))
+    return jsonify({"deleted": preset_id})
 
 
 MAX_EXCEL_CELL_CHARS = 32000
@@ -3378,6 +3547,23 @@ def sanitize_excel_row(row_vals):
     return [sanitize_excel_cell(v) for v in row_vals]
 
 
+def _resolve_export_columns(columns, args):
+    raw_cols = str(args.get("cols") or "").strip()
+    if raw_cols:
+        wanted = [k.strip() for k in raw_cols.split(",") if k.strip()]
+        if wanted:
+            wanted_set = set(wanted)
+            matched = [c for c in columns if c["key"] in wanted_set]
+            if matched:
+                return matched
+    category = str(args.get("category") or "all").strip()
+    if category and category != "all":
+        cat_cols = [c for c in columns if c.get("category") == category]
+        if cat_cols:
+            return cat_cols
+    return columns
+
+
 @app.route("/api/batches/<int:batch_id>/export/excel", methods=["GET"])
 def api_export_excel(batch_id: int):
     init_db()
@@ -3390,37 +3576,12 @@ def api_export_excel(batch_id: int):
         columns = json.loads(rec["columns_json"])
         all_rows = deserialize_rows(rec)
         rows, filter_summary = apply_filters_and_sort(columns, all_rows, request.args)
-        analytics = compute_analytics_from_data(columns, rows, year_filter="ALL")
+        export_cols = _resolve_export_columns(columns, request.args)
 
         wb = Workbook(write_only=True)
-
-        ws_summary = wb.create_sheet("Monthly Report Data")
-        ws_summary.append(sanitize_excel_row(["LedgerGrid Operations — Monthly Report Data"]))
-        ws_summary.append(sanitize_excel_row(["Source File", rec["file_name"], "Sheet", rec["sheet_name"], "Scope", filter_summary or "All Rows"]))
-        ws_summary.append(sanitize_excel_row(["Total Items", analytics["totalRows"], "Closed", analytics["closedCount"], "Open", analytics["openCount"]]))
-        ws_summary.append(sanitize_excel_row(["On Time SLA", analytics["onTimeCount"], "Overdue SLA", analytics["overdueCount"], "SLA Compliance %", analytics["slaCompliancePct"]]))
-        ws_summary.append([])
-
-        wc_pivot = analytics["workCenterPivot"]
-        ws_summary.append(sanitize_excel_row([f"Pivot: {wc_pivot['rowLabel']} x {wc_pivot['colLabel']}"]))
-        ws_summary.append(sanitize_excel_row([wc_pivot["rowLabel"], *wc_pivot["colValues"], "Total", "Overdue %", "Avg Elapsed (d)"]))
-        for pr in wc_pivot["rows"]:
-            ws_summary.append(sanitize_excel_row([pr["rowValue"], *[pr["cells"].get(cv, 0) for cv in wc_pivot["colValues"]], pr["total"], pr["overdueRate"], pr["avgElapsed"]]))
-
-        ws_trends = wb.create_sheet("Weekly & Monthly Trends")
-        ws_trends.append(["Monthly Trend Summary"])
-        ws_trends.append(["Month Key", "Month Label", "Total Intake", "Closed", "On Time", "Overdue", "SLA Compliance %", "Avg Elapsed (d)"])
-        for m in analytics["monthlySeries"]:
-            ws_trends.append(sanitize_excel_row([m["key"], m["label"], m["total"], m["closed"], m["onTime"], m["overdue"], m["slaCompliancePct"], m["avgElapsed"]]))
-        ws_trends.append([])
-        ws_trends.append(["Weekly Trend Summary (ISO Weeks)"])
-        ws_trends.append(["Week Key", "Week Label", "Total Intake", "Closed", "On Time", "Overdue", "SLA Compliance %", "Avg Elapsed (d)"])
-        for w in analytics["weeklySeries"]:
-            ws_trends.append(sanitize_excel_row([w["key"], w["label"], w["total"], w["closed"], w["onTime"], w["overdue"], w["slaCompliancePct"], w["avgElapsed"]]))
-
-        ws_raw = wb.create_sheet("Raw Data")
-        ws_raw.append(sanitize_excel_row([c["label"] for c in columns]))
-        col_keys = [c["key"] for c in columns]
+        ws_raw = wb.create_sheet("Grid View")
+        ws_raw.append(sanitize_excel_row([c["label"] for c in export_cols]))
+        col_keys = [c["key"] for c in export_cols]
         for r in rows:
             ws_raw.append(sanitize_excel_row([r["cells"].get(k) for k in col_keys]))
 
@@ -3428,7 +3589,8 @@ def api_export_excel(batch_id: int):
         wb.save(output)
         output.seek(0)
         base_name = os.path.splitext(rec["file_name"])[0]
-        suffix = "Filtered_Report" if filter_summary else "Converted_Report"
+        is_subset = bool(filter_summary) or len(export_cols) < len(columns)
+        suffix = "Filtered_Grid" if is_subset else "Grid_Export"
         return send_file(
             output,
             as_attachment=True,
@@ -3453,6 +3615,7 @@ def api_export_pdf(batch_id: int):
     columns = json.loads(rec["columns_json"])
     all_rows = deserialize_rows(rec)
     rows, filter_summary = apply_filters_and_sort(columns, all_rows, request.args)
+    export_cols = _resolve_export_columns(columns, request.args)
     analytics = compute_analytics_from_data(columns, rows, year_filter="ALL")
 
     buffer = io.BytesIO()
@@ -3462,10 +3625,10 @@ def api_export_pdf(batch_id: int):
     elements = [
         Paragraph(f"<b>LedgerGrid Operations Report — {html.escape(str(rec['file_name']))}</b>", styles["Title"]),
         Paragraph(
-            html.escape(f"Sheet: {rec['sheet_name']} | {scope_line} | Exported Rows: {len(rows):,} | Columns: {len(columns)}"),
+            html.escape(f"Sheet: {rec['sheet_name']} | {scope_line} | Exported Rows: {len(rows):,} | Visible Columns: {len(export_cols)} of {len(columns)}"),
             styles["Normal"],
         ),
-        Spacer(1, 12),
+        Spacer(1, 10),
     ]
 
     kpi_table = Table(
@@ -3490,94 +3653,26 @@ def api_export_pdf(batch_id: int):
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D4D4D8")),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("PADDING", (0, 0), (-1, -1), 6),
+                ("PADDING", (0, 0), (-1, -1), 5),
             ]
         )
     )
     elements.append(kpi_table)
-    elements.append(Spacer(1, 14))
+    elements.append(Spacer(1, 12))
 
-    pivot_specs = [
-        ("Pivot Summary — Main WorkCtr x SLA Status", analytics.get("workCenterPivot")),
-        ("Pivot Summary — Priority x SLA Status", analytics.get("prioritySlaPivot")),
-        ("Pivot Summary — Priority x Ageing", analytics.get("priorityAgeingPivot")),
-        ("Pivot Summary — Planner Group x Coding", analytics.get("plannerCodingPivot")),
-    ]
-    for p_title, pv in pivot_specs:
-        if not pv or not pv.get("rows"):
-            continue
-        elements.append(Paragraph(f"<b>{html.escape(p_title)}</b>", styles["Heading3"]))
-        pv_data = [[pv["rowLabel"], *pv["colValues"], "Row Total", "% of Total", "Overdue %"]]
-        for pr in pv["rows"]:
-            pv_data.append(
-                [
-                    textwrap.fill(str(pr["rowValue"]), 24),
-                    *[str(pr["cells"].get(cv, 0)) for cv in pv["colValues"]],
-                    str(pr["total"]),
-                    f"{pr['sharePct']}%",
-                    f"{pr['overdueRate']}%",
-                ]
-            )
-        pv_data.append(
-            ["Grand Total", *[str(pv["colTotals"].get(cv, 0)) for cv in pv["colValues"]], str(pv["grandTotal"]), "100.0%", "—"]
-        )
-        pv_tbl = Table(pv_data, repeatRows=1)
-        pv_tbl.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#18181B")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D4D4D8")),
-                    ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-                    ("PADDING", (0, 0), (-1, -1), 4),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ]
-            )
-        )
-        elements.append(pv_tbl)
-        elements.append(Spacer(1, 12))
-
-    monthly = analytics.get("monthlySeries") or []
-    if monthly:
-        elements.append(Paragraph("<b>Monthly Intake, Closure & SLA Trend</b>", styles["Heading3"]))
-        m_data = [["Month", "Total Intake", "Closed", "On Time SLA", "Overdue SLA", "SLA Compliance %"]]
-        for m in monthly:
-            m_data.append([
-                str(m.get("label") or m.get("key") or ""),
-                f"{m.get('total', 0):,}",
-                f"{m.get('closed', 0):,}",
-                f"{m.get('onTime', 0):,}",
-                f"{m.get('overdue', 0):,}",
-                f"{m.get('slaCompliancePct', 0)}%",
-            ])
-        m_tbl = Table(m_data, repeatRows=1)
-        m_tbl.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#18181B")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D4D4D8")),
-                    ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-                    ("PADDING", (0, 0), (-1, -1), 4),
-                ]
-            )
-        )
-        elements.append(m_tbl)
-
-    # Full dataset export: zero row truncation and zero column truncation (chunked into 8-column bands)
+    # Export exact visible grid columns & filtered/sorted rows (chunked into 8-column bands)
     band_size = 8
-    total_cols = len(columns)
+    total_cols = len(export_cols)
     row_chunk_size = 350
     for band_idx in range(0, max(1, total_cols), band_size):
-        band_cols = columns[band_idx : band_idx + band_size]
+        band_cols = export_cols[band_idx : band_idx + band_size]
         col_start = band_idx + 1
         col_end = min(total_cols, band_idx + len(band_cols))
-        elements.append(PageBreak())
+        if band_idx > 0:
+            elements.append(PageBreak())
         elements.append(
             Paragraph(
-                html.escape(f"Complete Records — Columns {col_start}–{col_end} of {total_cols} ({len(rows):,} Total Rows)"),
+                html.escape(f"Grid Records — Columns {col_start}–{col_end} of {total_cols} ({len(rows):,} Rows)"),
                 styles["Heading3"],
             )
         )
@@ -3586,7 +3681,7 @@ def api_export_pdf(batch_id: int):
             continue
         for r_start in range(0, len(rows), row_chunk_size):
             r_slice = rows[r_start : r_start + row_chunk_size]
-            tbl_data = [["#", *[textwrap.fill(str(c["label"]), 18) for c in band_cols]]]
+            tbl_data = [["Row #", *[textwrap.fill(str(c["label"]), 18) for c in band_cols]]]
             for offset, r in enumerate(r_slice, start=r_start + 1):
                 cells = r.get("cells") or {}
                 row_vals = [str(r.get("rowIndex") or r.get("rowNumber") or offset)]
@@ -3616,7 +3711,8 @@ def api_export_pdf(batch_id: int):
     doc.build(elements)
     buffer.seek(0)
     base_name = os.path.splitext(rec["file_name"])[0]
-    suffix = "Filtered_Report" if filter_summary else "Monthly_Report"
+    is_subset = bool(filter_summary) or len(export_cols) < len(columns)
+    suffix = "Filtered_Grid" if is_subset else "Grid_Export"
     return send_file(buffer, as_attachment=True, download_name=f"{base_name}_{suffix}.pdf", mimetype="application/pdf")
 
 

@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LedgerGrid Ops — Workspace, Filters, Pivots &amp; Graphs</title>
-  <meta name="description" content="Convert 13,000+ Excel rows with strict conversion confirmation, customizable SLA charts, AI company color memory, and Gemini AI reporting assistant." />
-  <meta name="keywords" content="Excel analytics, work order SLA reporting, pivot tables, customizable graphs, company color memory, Gemini AI" />
+  <title>LedgerGrid Ops — Workspace, Filters &amp; Graphs</title>
+  <meta name="description" content="Convert 13,000+ Excel rows with strict conversion confirmation, customizable SLA charts, AI company color memory, and filtered PDF/Excel grid exports." />
+  <meta name="keywords" content="Excel analytics, work order SLA reporting, grid filters, customizable graphs, company color memory" />
   <meta property="og:title" content="LedgerGrid Operations — SLA Analytics &amp; Custom Graphs" />
-  <meta property="og:description" content="Strict Excel conversion review lock, reconciled pivot tables, AI company color memory, and custom graph PDF/Excel exports." />
+  <meta property="og:description" content="Strict Excel conversion review lock, column-level filters, AI company color memory, and exact grid PDF/Excel exports." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -28,7 +28,7 @@
         <nav class="nav">
           <a href="/reports" class="nav-link active" data-guard-nav="true">
             <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
-            <span>Workspace &amp; Pivots</span>
+            <span>Workspace</span>
           </a>
           <a href="/custom-charts" class="nav-link" data-guard-nav="true">
             <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>
@@ -80,17 +80,15 @@
           </nav>
         </div>
 
-        <input type="search" id="table-search" class="top-search" placeholder="Search every cell in the workbook (e.g. pump 4521)..." autocomplete="off" maxlength="200" />
-
         <div class="topbar-actions">
           <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode">☾</button>
           <button type="button" id="btn-export-pdf" class="btn-secondary">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-            <span>Print PDF</span>
+            <span>Export PDF</span>
           </button>
           <button type="button" id="btn-export-excel" class="btn-secondary">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
-            <span>Excel Report</span>
+            <span>Export Excel</span>
           </button>
           <label class="btn-primary">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -107,7 +105,7 @@
         <div id="pending-review-banner" class="pending-review-banner no-print" hidden>
           <div>
             <strong style="font-size:0.9rem;">Reviewing Converted Workbook — Not Yet Saved to History</strong>
-            <div class="muted-meta" style="margin-top:2px;">Inspect the 500-row table, pivots, and graphs below. Confirm when satisfied to save to History, or reject to upload a corrected file.</div>
+            <div class="muted-meta" style="margin-top:2px;">Inspect the data grid and charts below. Confirm when satisfied to save to History, or reject to upload a corrected file.</div>
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:8px;">
             <button type="button" id="btn-reject-reupload" class="btn-reject-reupload">✕ Not Satisfied — Upload New File</button>
@@ -134,7 +132,7 @@
             <svg class="btn-svg" style="width:22px; height:22px;" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           </div>
           <h2>Workspace Ready — No Excel Workbook Loaded</h2>
-          <p class="subtitle">Upload your .xlsx or .csv file to choose data views, filter Excel categories, search every cell, reconcile pivot tables, and explore spacious charts strictly for that report.</p>
+          <p class="subtitle">Upload your .xlsx or .csv file to filter columns, search every cell, customize visible columns, and export the exact grid to PDF or Excel.</p>
           <div style="margin-top:16px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
             <label class="btn-primary">
               <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -145,21 +143,126 @@
         </div>
 
         <div id="workspace-populated" class="workspace-stack" hidden>
-          <!-- Workbook & Report Search Bar -->
-          <div class="card toolbar no-print batch-toolbar">
-            <div class="batch-toolbar-left">
-              <div class="search-input-wrap">
-                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input type="search" id="batch-search" class="form-input search-with-icon" placeholder="Search saved reports..." aria-label="Search saved reports" autocomplete="off" />
+          <!-- Top Filter Bar: Saved Report Picker, Year Filter & Export -->
+          <div class="card filter-shell no-print" id="cat-panel">
+            <div class="top-filter-row">
+              <div class="top-filter-left">
+                <div class="search-input-wrap batch-search-wrap">
+                  <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input type="search" id="batch-search" class="form-input search-with-icon" placeholder="Find saved report..." aria-label="Find saved report" autocomplete="off" />
+                </div>
+                <select id="batch-select" class="toolbar-select" aria-label="Saved report picker"></select>
+                <select id="year-filter" class="toolbar-select year-select" aria-label="Report year">
+                  <option value="ALL">All Years</option>
+                </select>
+                <div class="preset-group">
+                  <select id="saved-filter-select" class="form-input preset-select" aria-label="Saved Filter Presets">
+                    <option value="">Saved Presets…</option>
+                  </select>
+                  <button type="button" id="btn-save-filter" class="btn-secondary">Save Filter</button>
+                  <button type="button" id="btn-delete-saved-filter" class="btn-sm" hidden>Delete</button>
+                </div>
               </div>
-              <select id="batch-select" class="toolbar-select" aria-label="Workbook"></select>
-              <select id="year-filter" class="toolbar-select" aria-label="Report year">
-                <option value="ALL">All Report Dates (100%)</option>
-              </select>
+              <div class="top-filter-right">
+                <button type="button" id="btn-filtered-pdf" class="btn-secondary">Export PDF</button>
+                <button type="button" id="btn-filtered-excel" class="btn-primary">Export Excel</button>
+              </div>
             </div>
-            <div class="batch-toolbar-right">
-              <button type="button" id="btn-filtered-pdf" class="btn-secondary">Filtered PDF</button>
-              <button type="button" id="btn-filtered-excel" class="btn-primary">Export Filtered Excel</button>
+
+            <form id="save-filter-form" class="save-filter-form" hidden>
+              <input type="text" id="save-filter-name" class="form-input" placeholder="Preset name (e.g. Overdue Mechanical)..." maxlength="100" autocomplete="off" />
+              <button type="submit" class="btn-primary btn-sm-primary">Save</button>
+              <button type="button" id="btn-cancel-save-filter" class="btn-sm">Cancel</button>
+            </form>
+
+            <!-- Advanced Filter Row: Unified Search (with settings), Top-8 Category Filter, Columns Checklist & Reset -->
+            <div class="advanced-filter-row">
+              <div class="unified-search-box">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="search" id="panel-table-search" class="form-input unified-search-input" placeholder="Search records across columns..." aria-label="Search records" autocomplete="off" maxlength="200" />
+                <button type="button" id="btn-search-settings" class="search-settings-btn" aria-label="Search scope and match settings" aria-expanded="false" title="Search settings">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                  <span id="search-settings-dot" class="settings-active-dot" hidden></span>
+                </button>
+              </div>
+
+              <div class="explorer-combo category-combo">
+                <select id="category-filter-select" class="form-input explorer-select" aria-label="Filter by category column"></select>
+                <button type="button" id="btn-open-cat-popover" class="btn-secondary">Filter ▾</button>
+              </div>
+
+              <button type="button" id="btn-columns-picker" class="btn-secondary" aria-expanded="false">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/></svg>
+                <span>Columns</span>
+                <span id="columns-count-tag" class="col-count-tag tabular"></span>
+              </button>
+
+              <button type="button" id="btn-clear-all" class="btn-sm">Clear all</button>
+              <span id="filter-save-status" class="muted-meta filter-save-status" aria-live="polite"></span>
+            </div>
+
+            <!-- Removable Active Filter Pills -->
+            <div id="active-filters" class="chip-row" aria-live="polite"></div>
+            <div id="find-summary" class="muted-meta" aria-live="polite"></div>
+
+            <!-- Search Settings Popover -->
+            <div id="search-settings-popover" class="cat-popover search-settings-popover" hidden role="dialog" aria-label="Search settings">
+              <div class="cat-pop-head">
+                <strong>Search Options</strong>
+                <button type="button" id="search-settings-close" class="btn-sm" aria-label="Close">✕</button>
+              </div>
+              <div class="search-scope-group">
+                <span class="search-opt-heading">Scope</span>
+                <label class="search-radio-item">
+                  <input type="radio" name="search-scope-mode" id="scope-mode-all" value="ALL" checked />
+                  <span>All columns</span>
+                </label>
+                <label class="search-radio-item">
+                  <input type="radio" name="search-scope-mode" id="scope-mode-one" value="ONE" />
+                  <span>One column</span>
+                </label>
+                <select id="find-scope" class="form-input" aria-label="Specific search column" disabled>
+                  <option value="ALL">All columns</option>
+                </select>
+              </div>
+              <div class="search-exact-row">
+                <label class="find-opt">
+                  <input type="checkbox" id="find-exact" />
+                  <span>Exact cell match</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Category Values / More Columns Popover -->
+            <div id="cat-popover" class="cat-popover" hidden role="dialog" aria-label="Category filter">
+              <div class="cat-pop-head">
+                <strong id="cat-pop-title">Category</strong>
+                <button type="button" id="cat-pop-close" class="btn-sm" aria-label="Close">✕</button>
+              </div>
+              <input type="search" id="cat-pop-search" class="form-input" style="width:100%;" placeholder="Search values..." autocomplete="off" />
+              <div class="cat-pop-actions" id="cat-pop-actions">
+                <button type="button" id="cat-select-all" class="btn-sm">Select all</button>
+                <button type="button" id="cat-select-none" class="btn-sm">Clear</button>
+                <span id="cat-pop-count" class="muted-meta"></span>
+              </div>
+              <div id="cat-pop-list" class="cat-pop-list"></div>
+              <div class="cat-pop-foot" id="cat-pop-foot">
+                <button type="button" id="cat-pop-apply" class="btn-primary btn-sm-primary" style="margin-left:auto;">Apply</button>
+              </div>
+            </div>
+
+            <!-- Unified Columns Show/Hide Checklist Popover -->
+            <div id="columns-popover" class="cat-popover columns-popover" hidden role="dialog" aria-label="Show or hide columns">
+              <div class="cat-pop-head">
+                <strong>Show / Hide Columns</strong>
+                <button type="button" id="columns-pop-close" class="btn-sm" aria-label="Close">✕</button>
+              </div>
+              <input type="search" id="columns-pop-search" class="form-input" style="width:100%;" placeholder="Filter column names..." autocomplete="off" />
+              <div class="cat-pop-actions">
+                <button type="button" id="columns-show-all" class="btn-sm">Show all</button>
+                <span id="columns-pop-count" class="muted-meta"></span>
+              </div>
+              <div id="columns-pop-list" class="cat-pop-list columns-pop-list"></div>
             </div>
           </div>
 
@@ -190,133 +293,23 @@
             </div>
           </div>
 
-          <!-- Clean Dropdown-Based Excel Data Explorer & Filter Bar -->
-          <div class="card cat-panel no-print" id="cat-panel">
-            <div class="card-header" style="margin-bottom:14px;">
-              <div>
-                <h2 style="font-size:1rem;">Excel Data Explorer &amp; Category Filter</h2>
-                <p class="muted-meta">Choose which Excel data section to inspect, filter any category column, or search specific report records.</p>
-              </div>
-              <button type="button" id="btn-clear-all" class="btn-sm">Clear all filters &amp; search</button>
-            </div>
-
-            <div class="explorer-controls-grid">
-              <div class="explorer-field">
-                <label for="column-group-select">Data Type / Columns (Excel)</label>
-                <select id="column-group-select" class="form-input explorer-select"></select>
-              </div>
-
-              <div class="explorer-field">
-                <label for="category-filter-select">Filter by Category Column</label>
-                <div class="explorer-combo">
-                  <select id="category-filter-select" class="form-input explorer-select"></select>
-                  <button type="button" id="btn-open-cat-popover" class="btn-secondary">Filter Values ▾</button>
-                </div>
-              </div>
-
-              <div class="explorer-field explorer-field-search">
-                <label for="panel-table-search">Search Report Records</label>
-                <div class="explorer-combo">
-                  <div class="search-input-wrap" style="flex:1; min-width:160px;">
-                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                    <input type="search" id="panel-table-search" class="form-input search-with-icon" placeholder="Search notification, equipment, description..." autocomplete="off" maxlength="200" />
-                  </div>
-                  <select id="find-scope" class="form-input explorer-select" style="max-width:180px;" aria-label="Search scope">
-                    <option value="ALL">All columns</option>
-                  </select>
-                  <label class="find-opt" style="white-space:nowrap;">
-                    <input type="checkbox" id="find-exact" /> Exact match
-                  </label>
-                </div>
-              </div>
-            </div>
-
-            <div id="active-filters" class="chip-row" aria-live="polite"></div>
-            <div id="find-summary" class="muted-meta" aria-live="polite"></div>
-
-            <div id="cat-popover" class="cat-popover" hidden role="dialog" aria-label="Category values">
-              <div class="cat-pop-head">
-                <strong id="cat-pop-title">Category</strong>
-                <button type="button" id="cat-pop-close" class="btn-sm" aria-label="Close">✕</button>
-              </div>
-              <div class="cat-pop-sort">
-                <button type="button" id="cat-sort-asc" class="btn-sm">Sort A → Z</button>
-                <button type="button" id="cat-sort-desc" class="btn-sm">Sort Z → A</button>
-              </div>
-              <input type="search" id="cat-pop-search" class="form-input" style="width:100%;" placeholder="Search values..." autocomplete="off" />
-              <div class="cat-pop-actions">
-                <button type="button" id="cat-select-all" class="btn-sm">Select all</button>
-                <button type="button" id="cat-select-none" class="btn-sm">Clear</button>
-                <span id="cat-pop-count" class="muted-meta"></span>
-              </div>
-              <div id="cat-pop-list" class="cat-pop-list"></div>
-              <div class="cat-pop-foot">
-                <button type="button" id="cat-pop-reset" class="btn-sm">Reset this category</button>
-                <button type="button" id="cat-pop-apply" class="btn-primary btn-sm-primary">Apply</button>
-              </div>
-            </div>
-          </div>
-
           <!-- Data grid -->
           <div class="card table-card">
             <div class="card-header">
               <div>
-                <h2 id="grid-title">Raw Data Grid</h2>
-                <span id="grid-status" class="muted-meta tabular">Click a column heading to sort (Shift+click adds a second sort). Click any row to inspect every column.</span>
+                <h2 id="grid-title">Data Grid</h2>
+                <span id="grid-status" class="muted-meta tabular">Click a column heading to sort. Click any row to inspect every column.</span>
               </div>
-              <div class="pagination-controls no-print" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <form id="jump-form" class="jump-form" style="display:flex; gap:6px;">
-                  <input type="number" id="jump-row-input" min="1" placeholder="Go to result #" aria-label="Go to result number" />
-                  <button type="submit" class="btn-sm">Go</button>
-                </form>
-                <span id="page-info" class="tabular">Page 1 / 1</span>
-                <button type="button" id="prev-page" class="btn-sm">Prev 500</button>
-                <button type="button" id="next-page" class="btn-primary btn-sm-primary">Next 500</button>
+              <div class="pagination-controls no-print" id="pagination-controls">
+                <button type="button" id="prev-page" class="btn-sm">Prev</button>
+                <div id="page-numbers" class="page-numbers" aria-label="Pages"></div>
+                <button type="button" id="next-page" class="btn-sm">Next</button>
               </div>
             </div>
             <div class="table-scroll grid-scroll">
               <table id="segregated-table">
                 <thead id="reports-head"></thead>
                 <tbody id="reports-body"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- 5 Converted Pivot Tables -->
-          <div class="card table-card">
-            <div class="card-header">
-              <div>
-                <h2>Converted Pivot Summary Tables</h2>
-                <span id="pivot-meta" class="muted-meta tabular"></span>
-              </div>
-              <div class="pivot-tabs no-print">
-                <button type="button" class="cat-tab active" data-pivot="workcenter">WorkCtr × SLA</button>
-                <button type="button" class="cat-tab" data-pivot="prioritySla">Priority × SLA</button>
-                <button type="button" class="cat-tab" data-pivot="priorityAgeing">Priority × Ageing</button>
-                <button type="button" class="cat-tab" data-pivot="planner">Planner × Coding</button>
-                <button type="button" class="cat-tab" data-pivot="custom">Custom Pivot</button>
-              </div>
-            </div>
-
-            <div id="custom-pivot-builder" class="filter-sort-panel no-print" hidden>
-              <div class="filter-row">
-                <span class="filter-tag">Custom Pivot:</span>
-                <select id="custom-pivot-row"></select>
-                <span class="muted-meta">×</span>
-                <select id="custom-pivot-col"></select>
-                <select id="custom-pivot-metric">
-                  <option value="count">Record Count</option>
-                  <option value="avgElapsed">Avg Elapsed to Closure (d)</option>
-                  <option value="avgAge">Avg Request Age (d)</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="table-scroll">
-              <table>
-                <thead id="pivot-head"></thead>
-                <tbody id="pivot-body"></tbody>
-                <tfoot id="pivot-foot"></tfoot>
               </table>
             </div>
           </div>
@@ -545,7 +538,7 @@
     </div>
     <div class="ai-quick-chips">
       <button type="button" class="ai-chip" data-prompt="How do I upload 13k+ Excel rows?">Upload 13k+ rows</button>
-      <button type="button" class="ai-chip" data-prompt="Explain Pivot Grand Totals">Pivot totals</button>
+      <button type="button" class="ai-chip" data-prompt="How do column filters and presets work?">Column Filters</button>
       <button type="button" class="ai-chip" data-prompt="How do I export filtered PDF and Excel?">Filtered Export</button>
     </div>
     <div id="ai-helper-messages" class="ai-messages">

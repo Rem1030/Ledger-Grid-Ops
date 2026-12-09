@@ -1,12 +1,11 @@
-// Workspace controller: conversion review lock, dropdown-based Excel data categories & column sections,
-// report search + cell search, header sorting, 500-row paging, pivots, spacious Roboto graphs & company colour memory.
+// Workspace controller: conversion review lock, streamlined filter bars, unified search,
+// Columns show/hide checklist, header sorting, numbered paging, spacious Roboto graphs & company colour memory.
 (function () {
   const PAGE_SIZE = 500;
   let activeBatch = null;
   let batchesCache = [];
   let fullAnalytics = null;
   let graphConfig = null;
-  let currentPivot = 'workcenter';
   let pendingNavHref = null;
   const charts = {};
   const ranges = { line: 'fullYear', weekly: 'lastMonth', sla: 'fullYear' };
@@ -15,16 +14,16 @@
     filters: {}, // { columnKey: [values] }
     sort: [], // [{ key, dir }] max 2
     page: 1,
-    group: 'all', // selected Excel column section
     scope: 'ALL', // "Search in" column
     exact: false,
+    year: 'ALL',
+    visibleCols: null, // null = all columns shown, array = explicit visible column keys
     columns: [],
     allColumns: [],
     rows: [],
     totalPages: 1,
     filteredRows: 0,
     totalRows: 0,
-    jumpPos: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -38,7 +37,6 @@
     batchSelect: $('batch-select'),
     batchSearch: $('batch-search'),
     yearFilter: $('year-filter'),
-    search: $('table-search'),
     panelSearch: $('panel-table-search'),
   };
 
@@ -48,11 +46,10 @@
   const fmt = (n) => Number(n || 0).toLocaleString();
 
   function getSearchValue() {
-    return (els.panelSearch?.value || els.search?.value || '').trim();
+    return (els.panelSearch?.value || '').trim();
   }
 
   function setSearchValue(val) {
-    if (els.search && els.search.value !== val) els.search.value = val;
     if (els.panelSearch && els.panelSearch.value !== val) els.panelSearch.value = val;
   }
 
@@ -99,12 +96,28 @@
     }
   });
 
-  // ---------- query building ----------
+  // ---------- query building & request cancellation ----------
+  const inflight = { rows: null, analytics: null, popover: null };
+  function nextSignal(slot) {
+    if (inflight[slot]) inflight[slot].abort();
+    inflight[slot] = new AbortController();
+    return inflight[slot].signal;
+  }
+
+  function visibleGridColumns() {
+    if (!state.allColumns.length) return [];
+    if (!Array.isArray(state.visibleCols)) return state.allColumns;
+    const visSet = new Set(state.visibleCols);
+    const matched = state.allColumns.filter((c) => visSet.has(c.key));
+    return matched.length ? matched : state.allColumns;
+  }
+
   function buildFilterParams() {
     return new URLSearchParams({
       q: getSearchValue(),
       qcol: state.scope,
       qmode: state.exact ? 'exact' : 'contains',
+      year: state.year || 'ALL',
       filters: Object.keys(state.filters).length ? JSON.stringify(state.filters) : '',
       sort1: state.sort[0]?.key || 'ROW_INDEX',
       dir1: state.sort[0]?.dir || 'asc',
@@ -113,13 +126,221 @@
     });
   }
 
-  async function api(url, signal) {
-    const res = await fetch(url, { signal });
+  function buildExportParams() {
+    const qs = buildFilterParams();
+    const visCols = visibleGridColumns();
+    if (visCols.length && visCols.length < state.allColumns.length) {
+      qs.set('cols', visCols.map((c) => c.key).join(','));
+    }
+    return qs;
+  }
+
+  async function api(url, optsOrSignal) {
+    const opts =
+      optsOrSignal && typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal
+        ? { signal: optsOrSignal }
+        : optsOrSignal && typeof optsOrSignal === 'object'
+          ? { ...optsOrSignal }
+          : {};
+    opts.credentials = 'same-origin';
+    opts.cache = 'no-store';
+    const res = await fetch(url, opts);
     if (res.status === 401) {
       window.location.href = '/login';
       throw new Error('Signed out');
     }
     return res;
+  }
+
+  // ---------- persistent filter states & saved presets ----------
+  const LS_BATCH_PREFIX = 'lg_batch_filter_';
+  const LS_PRESETS_KEY = 'lg_filter_presets';
+  let savedPresetsCache = [];
+  let filterSaveTimer = null;
+
+  function serializeWorkspaceFilterState() {
+    return {
+      filters: state.filters,
+      sort: state.sort,
+      group: 'all',
+      scope: state.scope || 'ALL',
+      exact: Boolean(state.exact),
+      q: getSearchValue(),
+      year: state.year || 'ALL',
+      visibleCols: Array.isArray(state.visibleCols) ? [...state.visibleCols] : null,
+    };
+  }
+
+  function setFilterSaveStatus(msg) {
+    const el = $('filter-save-status');
+    if (el) el.textContent = msg || '';
+  }
+
+  function saveActiveFilterState() {
+    if (!activeBatch) return;
+    const batchId = activeBatch.id;
+    const payload = serializeWorkspaceFilterState();
+    try {
+      localStorage.setItem(`${LS_BATCH_PREFIX}${batchId}`, JSON.stringify(payload));
+    } catch {
+      /* ignore storage quota errors */
+    }
+    clearTimeout(filterSaveTimer);
+    api(`/api/batches/${batchId}/filter-state`, {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: payload }),
+    })
+      .then((res) => {
+        if (res.ok) setFilterSaveStatus('Filters saved');
+      })
+      .catch(() => {});
+  }
+
+  async function clearSavedBatchFilterState(batchId) {
+    if (!batchId) return;
+    clearTimeout(filterSaveTimer);
+    try {
+      localStorage.removeItem(`${LS_BATCH_PREFIX}${batchId}`);
+    } catch {
+      /* ignore */
+    }
+    setFilterSaveStatus('');
+    await api(`/api/batches/${batchId}/filter-state`, { method: 'DELETE' }).catch(() => {});
+  }
+
+  function applySavedStateToWorkspace(saved) {
+    if (!saved || typeof saved !== 'object') return false;
+    const validCols = new Set(state.allColumns.map((c) => c.key));
+
+    const nextFilters = {};
+    if (saved.filters && typeof saved.filters === 'object') {
+      for (const [k, vals] of Object.entries(saved.filters)) {
+        if (validCols.has(k) && Array.isArray(vals) && vals.length) {
+          nextFilters[k] = vals.map(String);
+        }
+      }
+    }
+    state.filters = nextFilters;
+
+    const nextSort = [];
+    if (Array.isArray(saved.sort)) {
+      for (const s of saved.sort.slice(0, 2)) {
+        if (s && s.key && (s.key === 'ROW_INDEX' || validCols.has(s.key))) {
+          nextSort.push({ key: s.key, dir: s.dir === 'desc' ? 'desc' : 'asc' });
+        }
+      }
+    }
+    state.sort = nextSort;
+
+    state.scope = saved.scope === 'ALL' || validCols.has(saved.scope) ? saved.scope : 'ALL';
+    state.exact = Boolean(saved.exact);
+    state.year = String(saved.year || 'ALL') || 'ALL';
+    state.page = 1;
+
+    if (Array.isArray(saved.visibleCols)) {
+      const filteredVis = saved.visibleCols.filter((k) => validCols.has(k));
+      if (!filteredVis.length || filteredVis.length >= state.allColumns.length) {
+        state.visibleCols = null;
+      } else {
+        state.visibleCols = filteredVis;
+      }
+    } else {
+      state.visibleCols = null;
+    }
+
+    setSearchValue(String(saved.q || ''));
+    syncSearchSettingsUI();
+    if (els.yearFilter) {
+      if (state.year !== 'ALL' && !Array.from(els.yearFilter.options).some((o) => o.value === state.year)) {
+        const opt = document.createElement('option');
+        opt.value = state.year;
+        opt.textContent = `Year ${state.year}`;
+        els.yearFilter.appendChild(opt);
+      }
+      els.yearFilter.value = state.year;
+    }
+
+    const catSel = $('category-filter-select');
+    if (catSel && catSel.value && !validCols.has(catSel.value)) catSel.value = '';
+    return true;
+  }
+
+  async function restoreBatchFilterState(batchId) {
+    let restored = null;
+    try {
+      const res = await api(`/api/batches/${batchId}/filter-state`);
+      if (res.ok) {
+        const body = await res.json();
+        if (body && body.state) restored = body.state;
+      }
+    } catch {
+      /* fallback to localStorage */
+    }
+    if (!restored) {
+      try {
+        const raw = localStorage.getItem(`${LS_BATCH_PREFIX}${batchId}`);
+        if (raw) restored = JSON.parse(raw);
+      } catch {
+        restored = null;
+      }
+    }
+    if (restored) {
+      applySavedStateToWorkspace(restored);
+      setFilterSaveStatus('Restored saved filters');
+    } else {
+      setFilterSaveStatus('');
+    }
+  }
+
+  function renderSavedPresetsSelect() {
+    const sel = $('saved-filter-select');
+    const delBtn = $('btn-delete-saved-filter');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML =
+      '<option value="">Saved Filters (Choose Preset)…</option>' +
+      savedPresetsCache
+        .map((p) => {
+          const filterCount = Object.keys(p.state?.filters || {}).length;
+          const extras = [];
+          if (p.state?.year && p.state.year !== 'ALL') extras.push(p.state.year);
+          if (filterCount) extras.push(`${filterCount} col${filterCount === 1 ? '' : 's'}`);
+          if (p.state?.q) extras.push('search');
+          const tag = extras.length ? ` (${extras.join(', ')})` : '';
+          return `<option value="${esc(p.id)}">${esc(p.name)}${esc(tag)}</option>`;
+        })
+        .join('');
+    if (prev && savedPresetsCache.some((p) => p.id === prev)) {
+      sel.value = prev;
+    }
+    if (delBtn) delBtn.hidden = !sel.value;
+  }
+
+  async function loadFilterPresets() {
+    try {
+      const res = await api('/api/filter-presets');
+      if (res.ok) {
+        savedPresetsCache = await res.json();
+        try {
+          localStorage.setItem(LS_PRESETS_KEY, JSON.stringify(savedPresetsCache));
+        } catch {
+          /* ignore */
+        }
+        renderSavedPresetsSelect();
+        return;
+      }
+    } catch {
+      /* fallback to localStorage */
+    }
+    try {
+      const raw = localStorage.getItem(LS_PRESETS_KEY);
+      savedPresetsCache = raw ? JSON.parse(raw) : [];
+    } catch {
+      savedPresetsCache = [];
+    }
+    renderSavedPresetsSelect();
   }
 
   // ---------- init ----------
@@ -128,7 +349,7 @@
     if (cfgRes.ok) graphConfig = await cfgRes.json();
     syncCustomizerInputs();
 
-    const batchesRes = await api('/api/batches');
+    const [batchesRes] = await Promise.all([api('/api/batches'), loadFilterPresets()]);
     batchesCache = batchesRes.ok ? await batchesRes.json() : [];
     populateBatchSelect(batchesCache);
 
@@ -188,18 +409,21 @@
     state.filters = {};
     state.sort = [];
     state.page = 1;
-    state.group = 'all';
     state.scope = 'ALL';
     state.exact = false;
-    state.jumpPos = 0;
+    state.year = 'ALL';
+    state.visibleCols = null;
     setSearchValue('');
-    const ex = $('find-exact');
-    if (ex) ex.checked = false;
+    syncSearchSettingsUI();
     if (els.yearFilter) els.yearFilter.value = 'ALL';
-    closePopover();
+    if ($('saved-filter-select')) $('saved-filter-select').value = '';
+    if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
+    if ($('save-filter-form')) $('save-filter-form').hidden = true;
+    setFilterSaveStatus('');
+    closeAllPopovers();
   }
 
-  async function loadBatch(batchMeta) {
+  async function loadBatch(batchMeta, options = {}) {
     activeBatch = batchMeta;
     resetViewState();
     state.allColumns = batchMeta.columns || [];
@@ -209,11 +433,25 @@
     if (els.populated) els.populated.hidden = false;
     if (els.banner) els.banner.hidden = Boolean(batchMeta.isConfirmed);
     if (els.batchSelect) els.batchSelect.value = String(batchMeta.id);
-    renderColumnGroupDropdown();
-    renderCategoryDropdown();
+    if (batchMeta.id && window.history?.replaceState) {
+      const targetUrl = `/reports?batch=${batchMeta.id}`;
+      if (window.location.pathname + window.location.search !== targetUrl) {
+        window.history.replaceState(null, '', targetUrl);
+      }
+    }
     populateFindScope();
-    populateCustomPivotSelects();
+    renderCategoryDropdown();
+    renderColumnsButtonTag();
+    if (!options.resetFilters) {
+      await restoreBatchFilterState(batchMeta.id);
+    } else {
+      await clearSavedBatchFilterState(batchMeta.id);
+    }
+    syncSearchSettingsUI();
+    renderCategoryDropdown();
+    renderColumnsButtonTag();
     renderActiveFilters();
+    renderSavedPresetsSelect();
     await refreshAll();
   }
 
@@ -236,8 +474,11 @@
     beginBusy();
     try {
       await Promise.all([fetchRows(mr), fetchAnalytics(ma)]);
+      if (pop.mode === 'values' && pop.key && !$('cat-popover')?.hidden) {
+        openPopover(pop.key, pop.btn).catch(() => {});
+      }
     } catch (e) {
-      /* session ended or request failed */
+      /* session ended, aborted, or request failed */
     } finally {
       endBusy();
     }
@@ -247,16 +488,22 @@
   async function fetchRows(mine) {
     if (!activeBatch) return;
     const qs = buildFilterParams();
-    qs.set('category', state.group);
+    qs.set('category', 'all');
     qs.set('page', String(state.page));
     qs.set('page_size', String(PAGE_SIZE));
-    const res = await api(`/api/batches/${activeBatch.id}/rows?${qs}`);
+    let res;
+    try {
+      res = await api(`/api/batches/${activeBatch.id}/rows?${qs}`, nextSignal('rows'));
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      throw err;
+    }
     if (!res.ok) return;
     const data = await res.json();
     if (mine !== undefined && mine !== seqRows) return;
     state.rows = data.rows;
-    state.columns = data.columns;
-    state.allColumns = data.allColumns;
+    state.allColumns = data.allColumns || state.allColumns;
+    state.columns = visibleGridColumns();
     state.totalPages = data.totalPages;
     state.filteredRows = data.filteredRows;
     state.totalRows = data.totalRows;
@@ -275,20 +522,70 @@
     return ` <span class="sort-mark">${arrow}${state.sort.length > 1 ? i + 1 : ''}</span>`;
   }
 
+  function buildPageModel(current, total) {
+    const maxPages = Math.max(1, Number(total || 1));
+    const cur = Math.min(Math.max(1, Number(current || 1)), maxPages);
+    if (maxPages <= 7) {
+      return Array.from({ length: maxPages }, (_, idx) => idx + 1);
+    }
+    const items = [1];
+    if (cur > 3) items.push('…');
+    const start = Math.max(2, cur - 1);
+    const end = Math.min(maxPages - 1, cur + 1);
+    for (let p = start; p <= end; p += 1) items.push(p);
+    if (cur < maxPages - 2) items.push('…');
+    items.push(maxPages);
+    return items;
+  }
+
+  function renderPagination(currentPage, totalPages) {
+    const prevBtn = $('prev-page');
+    const nextBtn = $('next-page');
+    const numsEl = $('page-numbers');
+    const total = Math.max(1, Number(totalPages || 1));
+    const cur = Math.min(Math.max(1, Number(currentPage || 1)), total);
+    if (prevBtn) prevBtn.disabled = cur <= 1;
+    if (nextBtn) nextBtn.disabled = cur >= total;
+    if (!numsEl) return;
+    const items = buildPageModel(cur, total);
+    numsEl.innerHTML = items
+      .map((item) => {
+        if (item === '…') return '<span class="page-ellipsis" aria-hidden="true">…</span>';
+        const isCur = item === cur;
+        return `<button type="button" class="page-btn${isCur ? ' active' : ''}" data-page="${item}"${isCur ? ' aria-current="page"' : ''}>${item}</button>`;
+      })
+      .join('');
+  }
+
+  function renderGridFromState() {
+    state.columns = visibleGridColumns();
+    renderGrid({
+      columns: state.columns,
+      rows: state.rows,
+      page: state.page,
+      pageSize: PAGE_SIZE,
+      totalPages: state.totalPages,
+      filteredRows: state.filteredRows,
+      totalRows: state.totalRows,
+    });
+  }
+
   function renderGrid(data) {
     const head = $('reports-head');
     const body = $('reports-body');
     if (!head || !body) return;
+    const cols = visibleGridColumns();
+    state.columns = cols;
     const terms = searchTerms();
     const scope = state.scope;
     head.innerHTML =
-      `<tr><th class="sortable" data-sort-key="ROW_INDEX" title="Sort by original Excel row">Row #${(state.sort[0]?.key === 'ROW_INDEX') ? sortMark('ROW_INDEX') : ''}</th>` +
-      data.columns.map((c) => `<th class="sortable" data-sort-key="${esc(c.key)}" title="Click to sort · Shift+click for 2nd sort">${esc(c.label)}${sortMark(c.key)}</th>`).join('') +
+      `<tr><th class="sortable" data-sort-key="ROW_INDEX" title="Click to sort by Excel row">Row #${state.sort[0]?.key === 'ROW_INDEX' ? sortMark('ROW_INDEX') : ''}</th>` +
+      cols.map((c) => `<th class="sortable" data-sort-key="${esc(c.key)}" title="Click to sort · Shift+click for 2nd sort">${esc(c.label)}${sortMark(c.key)}</th>`).join('') +
       '</tr>';
-    const offset = (data.page - 1) * data.pageSize;
+    const offset = (data.page - 1) * (data.pageSize || PAGE_SIZE);
     body.innerHTML = data.rows
       .map((r, i) => {
-        const cells = data.columns
+        const cells = cols
           .map((c) => {
             const raw = r.cells[c.key];
             const shown = raw === null || raw === undefined || raw === '' ? '—' : raw;
@@ -300,25 +597,14 @@
       })
       .join('');
     if (!data.rows.length) {
-      body.innerHTML = `<tr><td colspan="${data.columns.length + 1}" class="empty-row">No rows match the current filters / search.</td></tr>`;
+      body.innerHTML = `<tr><td colspan="${cols.length + 1}" class="empty-row">No rows match the current filters / search.</td></tr>`;
     }
 
-    $('page-info').textContent = `Page ${data.page} / ${data.totalPages}`;
-    $('prev-page').disabled = data.page <= 1;
-    $('next-page').disabled = data.page >= data.totalPages;
+    renderPagination(data.page, data.totalPages);
     const first = data.filteredRows ? offset + 1 : 0;
     const last = offset + data.rows.length;
     $('grid-status').textContent =
-      `Showing ${fmt(first)}–${fmt(last)} of ${fmt(data.filteredRows)} matching rows (${fmt(data.totalRows)} total)`;
-
-    if (state.jumpPos) {
-      const tr = body.querySelector(`tr[data-pos="${state.jumpPos}"]`);
-      state.jumpPos = 0;
-      if (tr) {
-        tr.scrollIntoView({ block: 'center' });
-        tr.classList.add('row-flash');
-      }
-    }
+      `Showing ${fmt(first)}–${fmt(last)} of ${fmt(data.filteredRows)} matching rows (${fmt(data.totalRows)} total) · ${cols.length} of ${state.allColumns.length} columns`;
   }
 
   function renderFindSummary(data) {
@@ -332,7 +618,7 @@
     const where = state.scope === 'ALL' ? 'any column' : (state.allColumns.find((c) => c.key === state.scope)?.label || 'column');
     box.textContent = data.filteredRows
       ? `Found ${fmt(data.filteredRows)} row${data.filteredRows === 1 ? '' : 's'} containing “${q}” in ${where}${state.exact ? ' (exact match)' : ''}.`
-      : `Nothing found for “${q}” in ${where}. Check spelling, change column scope, or uncheck Exact match.`;
+      : `Nothing found for “${q}” in ${where}. Check spelling, adjust search scope, or turn off Exact match.`;
   }
 
   $('reports-head')?.addEventListener('click', (e) => {
@@ -352,12 +638,15 @@
       if (idx === -1) {
         if (state.sort.length < 2) state.sort.push({ key, dir: 'asc' });
       } else if (idx === 0 && state.sort.length === 1) {
-        state.sort[0].dir = state.sort[0].dir === 'asc' ? 'desc' : 'asc';
+        if (state.sort[0].dir === 'asc') state.sort[0].dir = 'desc';
+        else state.sort = [];
       } else {
-        state.sort[idx].dir = state.sort[idx].dir === 'asc' ? 'desc' : 'asc';
+        if (state.sort[idx].dir === 'asc') state.sort[idx].dir = 'desc';
+        else state.sort.splice(idx, 1);
       }
     }
     state.page = 1;
+    saveActiveFilterState();
     refreshRowsOnly();
   }
 
@@ -406,13 +695,12 @@
       refreshRowsOnly();
     }
   });
-  $('jump-form')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const n = Math.floor(Number($('jump-row-input').value));
-    if (!n || n < 1) return;
-    const pos = Math.min(n, Math.max(1, state.filteredRows));
-    state.page = Math.ceil(pos / PAGE_SIZE);
-    state.jumpPos = pos;
+  $('page-numbers')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn) return;
+    const target = Number(btn.getAttribute('data-page'));
+    if (!target || target === state.page) return;
+    state.page = target;
     refreshRowsOnly();
   });
 
@@ -420,15 +708,19 @@
   async function fetchAnalytics(mine) {
     if (!activeBatch) return;
     const qs = buildFilterParams();
-    qs.set('year', els.yearFilter?.value || 'ALL');
-    const res = await api(`/api/batches/${activeBatch.id}/analytics?${qs}`);
+    let res;
+    try {
+      res = await api(`/api/batches/${activeBatch.id}/analytics?${qs}`, nextSignal('analytics'));
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      throw err;
+    }
     if (!res.ok) return;
     const an = await res.json();
     if (mine !== undefined && mine !== seqAn) return;
     fullAnalytics = an;
     populateYears(an.availableYears || []);
     updateStatCards(an);
-    renderPivotTable();
     renderCharts();
   }
 
@@ -436,17 +728,26 @@
     const sel = els.yearFilter;
     if (!sel) return;
     const want = ['ALL', ...years.map(String)];
+    const targetYear = want.includes(state.year) ? state.year : 'ALL';
+    if (state.year !== targetYear) state.year = targetYear;
     const have = Array.from(sel.options).map((o) => o.value);
-    if (want.join('|') === have.join('|')) return;
-    const keep = sel.value;
+    if (want.join('|') === have.join('|')) {
+      if (sel.value !== targetYear) sel.value = targetYear;
+      return;
+    }
     sel.innerHTML = years.length
-      ? '<option value="ALL">All Report Dates (100%)</option>' + years.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
-      : '<option value="ALL">All Report Dates (100%)</option>';
-    sel.value = want.includes(keep) ? keep : 'ALL';
+      ? '<option value="ALL">All Years</option>' + years.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
+      : '<option value="ALL">All Years</option>';
+    sel.value = targetYear;
   }
   els.yearFilter?.addEventListener('change', () => {
-    const mine = ++seqAn;
-    fetchAnalytics(mine).catch(() => {});
+    state.year = els.yearFilter?.value || 'ALL';
+    state.page = 1;
+    if ($('saved-filter-select')) $('saved-filter-select').value = '';
+    if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
+    renderActiveFilters();
+    saveActiveFilterState();
+    refreshAll();
   });
   els.batchSelect?.addEventListener('change', async () => {
     const b = batchesCache.find((x) => String(x.id) === els.batchSelect.value);
@@ -477,77 +778,6 @@
     $('stat-sla-bar').style.width = `${an.slaCompliancePct}%`;
     $('stat-elapsed-val').textContent = `${an.avgElapsedDays}d`;
     $('stat-age-meta').textContent = `Avg request age: ${an.avgRequestAge}d`;
-  }
-
-  let customPivotData = null;
-  async function fetchCustomPivot() {
-    if (!activeBatch) return;
-    const qs = new URLSearchParams({
-      rowKey: $('custom-pivot-row')?.value || '',
-      colKey: $('custom-pivot-col')?.value || '',
-      metric: $('custom-pivot-metric')?.value || 'count',
-    });
-    const res = await api(`/api/batches/${activeBatch.id}/custom-pivot?${qs}`);
-    if (res.ok) {
-      customPivotData = await res.json();
-      renderPivotTable();
-    }
-  }
-
-  function renderPivotTable() {
-    if (!fullAnalytics) return;
-    const map = {
-      workcenter: fullAnalytics.workCenterPivot,
-      prioritySla: fullAnalytics.prioritySlaPivot,
-      priorityAgeing: fullAnalytics.priorityAgeingPivot,
-      planner: fullAnalytics.plannerCodingPivot,
-      custom: customPivotData,
-    };
-    const p = map[currentPivot];
-    const head = $('pivot-head');
-    const body = $('pivot-body');
-    const foot = $('pivot-foot');
-    if (!p) {
-      head.innerHTML = '';
-      body.innerHTML = '<tr><td>Choose two columns above to build this pivot.</td></tr>';
-      foot.innerHTML = '';
-      return;
-    }
-    head.innerHTML = `<tr><th>${esc(p.rowLabel)}</th>${p.colValues.map((c) => `<th class="num">${esc(c)}</th>`).join('')}<th class="num">Total</th><th class="num">Overdue %</th></tr>`;
-    body.innerHTML = p.rows
-      .map(
-        (r) =>
-          `<tr><td><strong>${esc(r.rowValue)}</strong></td>${p.colValues
-            .map((c) => `<td class="num">${esc(r.cells[c] ?? 0)}</td>`)
-            .join('')}<td class="num"><strong>${esc(r.total)}</strong></td><td class="num">${esc(r.overdueRate)}%</td></tr>`,
-      )
-      .join('');
-    foot.innerHTML = `<tr><th>Grand Total</th>${p.colValues.map((c) => `<th class="num">${esc(p.colTotals[c] ?? 0)}</th>`).join('')}<th class="num">${esc(p.grandTotal)}</th><th class="num">—</th></tr>`;
-    $('pivot-meta').textContent = currentPivot === 'custom' ? 'Custom pivots use every row of the workbook' : 'Follows your active filters & search';
-  }
-
-  document.querySelectorAll('[data-pivot]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      currentPivot = btn.getAttribute('data-pivot');
-      document.querySelectorAll('[data-pivot]').forEach((b) => b.classList.toggle('active', b === btn));
-      $('custom-pivot-builder').hidden = currentPivot !== 'custom';
-      if (currentPivot === 'custom') fetchCustomPivot();
-      else renderPivotTable();
-    });
-  });
-  ['custom-pivot-row', 'custom-pivot-col', 'custom-pivot-metric'].forEach((id) => $(id)?.addEventListener('change', fetchCustomPivot));
-
-  function populateCustomPivotSelects() {
-    const cats = state.allColumns.filter((c) => !c.isDate && c.uniqueCount >= 1 && c.uniqueCount <= 200);
-    const opts = cats.map((c) => `<option value="${esc(c.key)}">${esc(c.label)}</option>`).join('');
-    const r = $('custom-pivot-row');
-    const c = $('custom-pivot-col');
-    if (r) r.innerHTML = opts;
-    if (c) {
-      c.innerHTML = opts;
-      if (cats.length > 1) c.value = cats[1].key;
-    }
-    customPivotData = null;
   }
 
   function parseSeriesDayKey(key) {
@@ -634,46 +864,152 @@
   });
 
   // =====================================================================
-  //  DROPDOWN-BASED EXCEL DATA CATEGORIES & COLUMN SECTIONS
+  //  FILTERS: TOP-8 CATEGORIES (+ MORE), COLUMNS CHECKLIST, SEARCH OPTIONS
   // =====================================================================
   const PREFERRED = [/^area$/i, /work\s*ctr|workcenter/i, /priorit/i, /^status/i, /sla/i, /created\s*by/i, /planner/i, /coding/i, /company|client|vendor|contractor/i];
 
   function categoryColumns() {
-    const cols = state.allColumns.filter((c) => !c.isDate && !c.isNumeric && c.uniqueCount >= 2 && c.uniqueCount <= 200);
+    const cols = state.allColumns.filter((c) => !c.isDate && c.uniqueCount >= 1);
     const rank = (c) => {
       const i = PREFERRED.findIndex((re) => re.test(c.label.trim()));
-      return i === -1 ? 99 : i;
+      if (i !== -1) return i;
+      return c.isNumeric ? 200 : 99;
     };
     return cols.map((c, idx) => ({ c, idx })).sort((a, b) => rank(a.c) - rank(b.c) || a.idx - b.idx).map((x) => x.c);
   }
 
-  function renderColumnGroupDropdown() {
-    const sel = $('column-group-select');
-    if (!sel) return;
-    const groups = [];
-    const groupCounts = {};
-    state.allColumns.forEach((c) => {
-      if (c.category) {
-        groupCounts[c.category] = (groupCounts[c.category] || 0) + 1;
-        if (!groups.some((g) => g.id === c.category)) {
-          groups.push({ id: c.category, label: c.categoryLabel || c.category });
-        }
-      }
-    });
-    sel.innerHTML =
-      `<option value="all">All Excel Columns (${state.allColumns.length} cols)</option>` +
-      groups
-        .map((g) => `<option value="${esc(g.id)}">${esc(g.label)} (${groupCounts[g.id]} cols)</option>`)
-        .join('');
-    sel.value = state.group || 'all';
+  function closeAllPopovers(except) {
+    if (except !== 'cat') closePopover();
+    if (except !== 'columns') closeColumnsPopover();
+    if (except !== 'search') closeSearchSettingsPopover();
   }
 
-  $('column-group-select')?.addEventListener('change', (e) => {
-    state.group = e.target.value || 'all';
-    state.page = 1;
-    refreshRowsOnly();
+  function positionFloatingPopover(popoverEl, anchorEl, preferredWidth) {
+    const panel = $('cat-panel');
+    if (!panel || !popoverEl || !anchorEl) return;
+    const pr = panel.getBoundingClientRect();
+    const br = anchorEl.getBoundingClientRect();
+    const width = preferredWidth || popoverEl.offsetWidth || 320;
+    let left = br.left - pr.left;
+    left = Math.max(8, Math.min(left, pr.width - width - 8));
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${br.bottom - pr.top + 8}px`;
+  }
+
+  // ---- Unified Columns Show/Hide Checklist ----
+  function renderColumnsButtonTag() {
+    const tag = $('columns-count-tag');
+    if (!tag) return;
+    const total = state.allColumns.length;
+    const vis = visibleGridColumns().length;
+    tag.textContent = vis < total ? `(${vis}/${total})` : `(${total})`;
+  }
+
+  function renderColumnsChecklist() {
+    const listEl = $('columns-pop-list');
+    const countEl = $('columns-pop-count');
+    if (!listEl) return;
+    const term = ($('columns-pop-search')?.value || '').trim().toLowerCase();
+    const visSet = Array.isArray(state.visibleCols)
+      ? new Set(state.visibleCols)
+      : new Set(state.allColumns.map((c) => c.key));
+
+    const groups = [];
+    const groupMap = new Map();
+    state.allColumns.forEach((c) => {
+      if (term && !c.label.toLowerCase().includes(term)) return;
+      const gKey = c.category || 'other';
+      const gLabel = c.categoryLabel || 'Columns';
+      if (!groupMap.has(gKey)) {
+        const entry = { id: gKey, label: gLabel, cols: [] };
+        groupMap.set(gKey, entry);
+        groups.push(entry);
+      }
+      groupMap.get(gKey).cols.push(c);
+    });
+
+    if (!groups.length) {
+      listEl.innerHTML = '<div class="muted-meta" style="padding:10px;">No columns match.</div>';
+    } else {
+      listEl.innerHTML = groups
+        .map(
+          (g) =>
+            `<div class="cols-group-heading">${esc(g.label)}</div>` +
+            g.cols
+              .map(
+                (c) => `<label class="cat-pop-item"><input type="checkbox" data-col-key="${esc(c.key)}" ${visSet.has(c.key) ? 'checked' : ''} />
+                  <span class="cat-pop-label">${esc(c.label)}</span></label>`,
+              )
+              .join(''),
+        )
+        .join('');
+    }
+    const visCount = visibleGridColumns().length;
+    if (countEl) countEl.textContent = `${visCount} of ${state.allColumns.length} visible`;
+  }
+
+  function openColumnsPopover() {
+    const p = $('columns-popover');
+    const btn = $('btn-columns-picker');
+    if (!p || !btn) return;
+    closeAllPopovers('columns');
+    if ($('columns-pop-search')) $('columns-pop-search').value = '';
+    renderColumnsChecklist();
+    positionFloatingPopover(p, btn, 350);
+    p.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeColumnsPopover() {
+    const p = $('columns-popover');
+    if (p) p.hidden = true;
+    $('btn-columns-picker')?.setAttribute('aria-expanded', 'false');
+  }
+
+  $('btn-columns-picker')?.addEventListener('click', () => {
+    const p = $('columns-popover');
+    if (p && !p.hidden) closeColumnsPopover();
+    else openColumnsPopover();
+  });
+  $('columns-pop-close')?.addEventListener('click', closeColumnsPopover);
+  $('columns-pop-search')?.addEventListener('input', renderColumnsChecklist);
+
+  $('columns-pop-list')?.addEventListener('change', (e) => {
+    const cb = e.target.closest('input[data-col-key]');
+    if (!cb) return;
+    const key = cb.getAttribute('data-col-key');
+    const currentSet = Array.isArray(state.visibleCols)
+      ? new Set(state.visibleCols)
+      : new Set(state.allColumns.map((c) => c.key));
+
+    if (cb.checked) {
+      currentSet.add(key);
+    } else {
+      if (currentSet.size <= 1) {
+        cb.checked = true;
+        return;
+      }
+      currentSet.delete(key);
+    }
+    const ordered = state.allColumns.map((c) => c.key).filter((k) => currentSet.has(k));
+    state.visibleCols = ordered.length >= state.allColumns.length ? null : ordered;
+    renderColumnsButtonTag();
+    renderColumnsChecklist();
+    renderActiveFilters();
+    renderGridFromState();
+    saveActiveFilterState();
   });
 
+  $('columns-show-all')?.addEventListener('click', () => {
+    state.visibleCols = null;
+    renderColumnsButtonTag();
+    renderColumnsChecklist();
+    renderActiveFilters();
+    renderGridFromState();
+    saveActiveFilterState();
+  });
+
+  // ---- Top-8 Category Filter + "More columns…" ----
   function renderCategoryDropdown() {
     const sel = $('category-filter-select');
     const btn = $('btn-open-cat-popover');
@@ -685,50 +1021,104 @@
       if (btn) btn.disabled = true;
       return;
     }
+    const top8 = cols.slice(0, 8);
+    const rest = cols.slice(8);
     const prev = sel.value;
     sel.disabled = false;
     if (btn) btn.disabled = false;
     sel.innerHTML =
-      '<option value="">Select a category column to filter…</option>' +
-      cols
+      '<option value="">Filter by category…</option>' +
+      top8
         .map((c) => {
           const active = state.filters[c.key];
           const mark = active ? `✓ [${active.length}/${c.uniqueCount}] ` : '';
-          return `<option value="${esc(c.key)}">${mark}${esc(c.label)} (${c.uniqueCount} values)</option>`;
+          return `<option value="${esc(c.key)}">${mark}${esc(c.label)} (${c.uniqueCount})</option>`;
         })
-        .join('');
-    if (prev && cols.some((c) => c.key === prev)) sel.value = prev;
+        .join('') +
+      (rest.length ? `<option value="__MORE__">More columns… (${rest.length})</option>` : '');
+    if (prev && top8.some((c) => c.key === prev)) sel.value = prev;
   }
 
   $('category-filter-select')?.addEventListener('change', () => {
-    const key = $('category-filter-select')?.value;
-    const anchor = $('btn-open-cat-popover') || $('category-filter-select');
-    if (key) openPopover(key, anchor);
-    else closePopover();
+    const sel = $('category-filter-select');
+    const val = sel?.value;
+    const anchor = $('btn-open-cat-popover') || sel;
+    if (!val) {
+      closePopover();
+    } else if (val === '__MORE__') {
+      sel.value = '';
+      openMoreColumnsPopover(anchor);
+    } else {
+      openPopover(val, anchor);
+    }
   });
 
   $('btn-open-cat-popover')?.addEventListener('click', () => {
     const sel = $('category-filter-select');
     if (!sel) return;
-    if (!sel.value && sel.options.length > 1) {
-      sel.value = sel.options[1].value;
+    if (!sel.value) {
+      const topFirst = categoryColumns()[0];
+      if (topFirst) sel.value = topFirst.key;
     }
-    if (sel.value) openPopover(sel.value, $('btn-open-cat-popover'));
+    if (sel.value === '__MORE__') {
+      sel.value = '';
+      openMoreColumnsPopover($('btn-open-cat-popover'));
+    } else if (sel.value) {
+      openPopover(sel.value, $('btn-open-cat-popover'));
+    }
   });
 
+  // ---- Active Filter Pills (Removable Chips) ----
   function renderActiveFilters() {
     const box = $('active-filters');
     if (!box) return;
     const label = (k) => state.allColumns.find((c) => c.key === k)?.label || k;
-    box.innerHTML = Object.entries(state.filters)
-      .map(([k, vals]) => {
-        const nice = vals.map((v) => (v === '__BLANK__' ? '(Blanks)' : v));
-        const shown = nice.slice(0, 3).join(', ') + (nice.length > 3 ? ` +${nice.length - 3}` : '');
-        return `<span class="chip"><strong>${esc(label(k))}:</strong> ${esc(shown)} <button type="button" class="chip-x" data-remove-filter="${esc(k)}" aria-label="Remove ${esc(label(k))} filter">✕</button></span>`;
-      })
-      .join('');
+    const chips = [];
+    if (state.year && state.year !== 'ALL') {
+      chips.push(`<span class="chip"><strong>Year:</strong> ${esc(state.year)} <button type="button" class="chip-x" data-clear-year="true" aria-label="Remove year filter">✕</button></span>`);
+    }
+    const q = getSearchValue();
+    if (q) {
+      const scopeName = state.scope === 'ALL' ? '' : `${label(state.scope)}`;
+      const opts = [scopeName, state.exact ? 'Exact' : ''].filter(Boolean).join(', ');
+      const prefix = opts ? `Search (${opts}):` : 'Search:';
+      chips.push(`<span class="chip"><strong>${esc(prefix)}</strong> “${esc(q)}” <button type="button" class="chip-x" data-clear-search="true" aria-label="Remove search filter">✕</button></span>`);
+    }
+    Object.entries(state.filters).forEach(([k, vals]) => {
+      const nice = vals.map((v) => (v === '__BLANK__' ? '(Blanks)' : v));
+      const shown = nice.slice(0, 3).join(', ') + (nice.length > 3 ? ` +${nice.length - 3}` : '');
+      chips.push(`<span class="chip"><strong>${esc(label(k))}:</strong> ${esc(shown)} <button type="button" class="chip-x" data-remove-filter="${esc(k)}" aria-label="Remove ${esc(label(k))} filter">✕</button></span>`);
+    });
+    if (Array.isArray(state.visibleCols) && state.visibleCols.length < state.allColumns.length) {
+      chips.push(`<span class="chip"><strong>Columns:</strong> ${state.visibleCols.length}/${state.allColumns.length} shown <button type="button" class="chip-x" data-reset-cols="true" aria-label="Show all columns">✕</button></span>`);
+    }
+    box.innerHTML = chips.join('');
   }
+
   $('active-filters')?.addEventListener('click', (e) => {
+    const yBtn = e.target.closest('[data-clear-year]');
+    if (yBtn) {
+      state.year = 'ALL';
+      if (els.yearFilter) els.yearFilter.value = 'ALL';
+      afterFilterChange();
+      return;
+    }
+    const sBtn = e.target.closest('[data-clear-search]');
+    if (sBtn) {
+      setSearchValue('');
+      afterFilterChange();
+      return;
+    }
+    const cBtn = e.target.closest('[data-reset-cols]');
+    if (cBtn) {
+      state.visibleCols = null;
+      renderColumnsButtonTag();
+      renderColumnsChecklist();
+      renderActiveFilters();
+      renderGridFromState();
+      saveActiveFilterState();
+      return;
+    }
     const x = e.target.closest('[data-remove-filter]');
     if (!x) return;
     delete state.filters[x.getAttribute('data-remove-filter')];
@@ -737,36 +1127,178 @@
 
   function afterFilterChange() {
     state.page = 1;
+    if ($('saved-filter-select')) $('saved-filter-select').value = '';
+    if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
     renderCategoryDropdown();
     renderActiveFilters();
+    saveActiveFilterState();
     refreshAll();
   }
 
-  // ---- popover ----
-  const pop = { key: null, items: [], selected: new Set(), btn: null, hadFilter: false };
+  // ---- Saved Filters Presets UI ----
+  $('saved-filter-select')?.addEventListener('change', (e) => {
+    const presetId = e.target.value;
+    const delBtn = $('btn-delete-saved-filter');
+    if (delBtn) delBtn.hidden = !presetId;
+    if (!presetId) return;
+    const preset = savedPresetsCache.find((p) => p.id === presetId);
+    if (!preset) return;
+    closeAllPopovers();
+    applySavedStateToWorkspace(preset.state);
+    renderCategoryDropdown();
+    renderColumnsButtonTag();
+    renderActiveFilters();
+    saveActiveFilterState();
+    setFilterSaveStatus(`Applied “${preset.name}”`);
+    refreshAll();
+  });
+
+  $('btn-save-filter')?.addEventListener('click', () => {
+    const form = $('save-filter-form');
+    const inp = $('save-filter-name');
+    if (!form || !inp) return;
+    form.hidden = false;
+    const selId = $('saved-filter-select')?.value;
+    const existing = savedPresetsCache.find((p) => p.id === selId);
+    if (existing) {
+      inp.value = existing.name;
+    } else {
+      const colNames = Object.keys(state.filters)
+        .map((k) => state.allColumns.find((c) => c.key === k)?.label || k)
+        .slice(0, 2);
+      const q = getSearchValue();
+      const parts = [];
+      if (state.year && state.year !== 'ALL') parts.push(state.year);
+      if (colNames.length) parts.push(colNames.join(' + '));
+      if (q) parts.push(`"${q}"`);
+      inp.value = parts.length ? parts.join(' · ') : `${activeBatch?.fileName || 'Workspace'} View`;
+    }
+    inp.focus();
+    inp.select();
+  });
+
+  $('btn-cancel-save-filter')?.addEventListener('click', () => {
+    const form = $('save-filter-form');
+    if (form) form.hidden = true;
+  });
+
+  $('save-filter-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const inp = $('save-filter-name');
+    const name = (inp?.value || '').trim();
+    if (!name || !activeBatch) return;
+    const currentSelId = $('saved-filter-select')?.value;
+    const existing = savedPresetsCache.find((p) => p.id === currentSelId && p.name.toLowerCase() === name.toLowerCase());
+    const payload = {
+      id: existing ? existing.id : undefined,
+      name,
+      batchId: activeBatch.id,
+      state: serializeWorkspaceFilterState(),
+    };
+    try {
+      const res = await api('/api/filter-presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const saved = await res.json();
+        await loadFilterPresets();
+        const sel = $('saved-filter-select');
+        if (sel) sel.value = saved.id;
+        if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = false;
+        if ($('save-filter-form')) $('save-filter-form').hidden = true;
+        saveActiveFilterState();
+        setFilterSaveStatus(`Saved preset “${saved.name}”`);
+      }
+    } catch {
+      setFilterSaveStatus('Could not save preset');
+    }
+  });
+
+  $('btn-delete-saved-filter')?.addEventListener('click', async () => {
+    const sel = $('saved-filter-select');
+    const id = sel?.value;
+    if (!id) return;
+    await api(`/api/filter-presets/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    if (sel) sel.value = '';
+    if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
+    await loadFilterPresets();
+    setFilterSaveStatus('Deleted preset');
+  });
+
+  // ---- Category Value & More Columns Popover ----
+  const pop = { mode: 'values', key: null, items: [], selected: new Set(), btn: null, hadFilter: false, truncated: false, distinct: 0 };
+
+  function openMoreColumnsPopover(btn) {
+    if (!activeBatch) return;
+    closeAllPopovers('cat');
+    pop.mode = 'columns';
+    pop.key = null;
+    pop.btn = btn;
+    const rest = categoryColumns().slice(8);
+    $('cat-pop-title').textContent = `More Columns (${rest.length})`;
+    $('cat-pop-search').value = '';
+    $('cat-pop-search').placeholder = 'Search columns...';
+    if ($('cat-pop-actions')) $('cat-pop-actions').hidden = true;
+    if ($('cat-pop-foot')) $('cat-pop-foot').hidden = true;
+    pop.items = rest;
+    renderMoreColumnsList();
+    positionFloatingPopover($('cat-popover'), btn, 320);
+    $('cat-popover').hidden = false;
+  }
+
+  function renderMoreColumnsList() {
+    const term = ($('cat-pop-search').value || '').trim().toLowerCase();
+    const list = term ? pop.items.filter((c) => c.label.toLowerCase().includes(term)) : pop.items;
+    $('cat-pop-list').innerHTML = list.length
+      ? list
+          .map((c) => {
+            const active = state.filters[c.key];
+            const badge = active ? `<span class="cat-pop-active-tag">✓ ${active.length}</span>` : '';
+            return `<button type="button" class="cat-pop-item cat-pop-col-pick" data-more-col="${esc(c.key)}">
+              <span class="cat-pop-label">${esc(c.label)}</span>${badge}<span class="cat-pop-n tabular">${fmt(c.uniqueCount)}</span></button>`;
+          })
+          .join('')
+      : '<div class="muted-meta" style="padding:10px;">No matching columns.</div>';
+  }
 
   async function openPopover(key, btn) {
     if (!activeBatch) return;
+    closeAllPopovers('cat');
+    pop.mode = 'values';
     pop.key = key;
     pop.btn = btn;
     const meta = state.allColumns.find((c) => c.key === key);
     $('cat-pop-title').textContent = meta?.label || 'Category';
     $('cat-pop-search').value = '';
+    $('cat-pop-search').placeholder = 'Search values...';
+    if ($('cat-pop-actions')) $('cat-pop-actions').hidden = false;
+    if ($('cat-pop-foot')) $('cat-pop-foot').hidden = false;
     $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Loading values…</div>';
-    placePopover(btn);
+    positionFloatingPopover($('cat-popover'), btn, 320);
     $('cat-popover').hidden = false;
 
     const qs = buildFilterParams();
     qs.set('key', key);
-    const res = await api(`/api/batches/${activeBatch.id}/category-values?${qs}`);
+    let res;
+    try {
+      res = await api(`/api/batches/${activeBatch.id}/category-values?${qs}`, nextSignal('popover'));
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Could not load values.</div>';
+      return;
+    }
     if (!res.ok) {
       $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Could not load values.</div>';
       return;
     }
     const data = await res.json();
-    if (pop.key !== key) return;
+    if (pop.mode !== 'values' || pop.key !== key) return;
     const existing = state.filters[key];
     pop.hadFilter = Boolean(existing);
+    pop.truncated = Boolean(data.truncated);
+    pop.distinct = Number(data.distinct || data.values.length);
     const known = new Set(data.values.map((v) => v.value));
     pop.items = [...data.values];
     (existing || []).forEach((v) => {
@@ -776,22 +1308,15 @@
     renderPopList();
   }
 
-  function placePopover(btn) {
-    const panel = $('cat-panel');
-    const p = $('cat-popover');
-    if (!panel || !p || !btn) return;
-    const pr = panel.getBoundingClientRect();
-    const br = btn.getBoundingClientRect();
-    const width = 320;
-    let left = br.left - pr.left;
-    left = Math.max(8, Math.min(left, pr.width - width - 8));
-    p.style.left = `${left}px`;
-    p.style.top = `${br.bottom - pr.top + 8}px`;
-  }
-
   function visibleItems() {
     const term = ($('cat-pop-search').value || '').trim().toLowerCase();
     return term ? pop.items.filter((i) => i.label.toLowerCase().includes(term)) : pop.items;
+  }
+
+  function updatePopCount() {
+    const suffix = pop.truncated ? ` (top ${pop.items.length} of ${fmt(pop.distinct)})` : '';
+    $('cat-pop-count').textContent = `${pop.selected.size} of ${pop.items.length} selected${suffix}`;
+    $('cat-pop-apply').disabled = pop.selected.size === 0;
   }
 
   function renderPopList() {
@@ -804,21 +1329,31 @@
           )
           .join('')
       : '<div class="muted-meta" style="padding:10px;">No values match.</div>';
-    $('cat-pop-count').textContent = `${pop.selected.size} of ${pop.items.length} selected`;
-    $('cat-pop-apply').disabled = pop.selected.size === 0;
+    updatePopCount();
   }
 
+  $('cat-pop-list')?.addEventListener('click', (e) => {
+    const colBtn = e.target.closest('button[data-more-col]');
+    if (colBtn && pop.mode === 'columns') {
+      const colKey = colBtn.getAttribute('data-more-col');
+      if (colKey) openPopover(colKey, pop.btn || $('btn-open-cat-popover'));
+    }
+  });
+
   $('cat-pop-list')?.addEventListener('change', (e) => {
+    if (pop.mode !== 'values') return;
     const cb = e.target.closest('input[data-v-idx]');
     if (!cb) return;
     const item = pop.items[Number(cb.getAttribute('data-v-idx'))];
     if (!item) return;
     if (cb.checked) pop.selected.add(item.value);
     else pop.selected.delete(item.value);
-    $('cat-pop-count').textContent = `${pop.selected.size} of ${pop.items.length} selected`;
-    $('cat-pop-apply').disabled = pop.selected.size === 0;
+    updatePopCount();
   });
-  $('cat-pop-search')?.addEventListener('input', renderPopList);
+  $('cat-pop-search')?.addEventListener('input', () => {
+    if (pop.mode === 'columns') renderMoreColumnsList();
+    else renderPopList();
+  });
   $('cat-select-all')?.addEventListener('click', () => {
     visibleItems().forEach((i) => pop.selected.add(i.value));
     renderPopList();
@@ -828,8 +1363,13 @@
     renderPopList();
   });
   $('cat-pop-apply')?.addEventListener('click', () => {
-    if (!pop.key || pop.selected.size === 0) return;
-    if (pop.selected.size === pop.items.length && pop.items.every((i) => pop.selected.has(i.value)) && pop.items.every((i) => i.count > 0)) {
+    if (pop.mode !== 'values' || !pop.key || pop.selected.size === 0) return;
+    const allSelected =
+      !pop.truncated &&
+      pop.selected.size === pop.items.length &&
+      pop.items.every((i) => pop.selected.has(i.value)) &&
+      pop.items.every((i) => i.count > 0);
+    if (allSelected) {
       delete state.filters[pop.key];
     } else {
       state.filters[pop.key] = Array.from(pop.selected);
@@ -837,94 +1377,177 @@
     closePopover();
     afterFilterChange();
   });
-  $('cat-pop-reset')?.addEventListener('click', () => {
-    if (!pop.key) return;
-    delete state.filters[pop.key];
-    closePopover();
-    afterFilterChange();
-  });
-  $('cat-sort-asc')?.addEventListener('click', () => {
-    state.sort = [{ key: pop.key, dir: 'asc' }];
-    closePopover();
-    state.page = 1;
-    refreshRowsOnly();
-  });
-  $('cat-sort-desc')?.addEventListener('click', () => {
-    state.sort = [{ key: pop.key, dir: 'desc' }];
-    closePopover();
-    state.page = 1;
-    refreshRowsOnly();
-  });
   function closePopover() {
     const p = $('cat-popover');
     if (p) p.hidden = true;
     pop.key = null;
   }
   $('cat-pop-close')?.addEventListener('click', closePopover);
+
+  // ---- Unified Search & Search Settings Popover ----
+  function populateFindScope() {
+    const sel = $('find-scope');
+    if (!sel) return;
+    sel.innerHTML =
+      '<option value="ALL">All columns</option>' +
+      state.allColumns.map((c) => `<option value="${esc(c.key)}">${esc(c.label)}</option>`).join('');
+    sel.value = 'ALL';
+  }
+
+  function syncSearchSettingsUI() {
+    const sel = $('find-scope');
+    const exactCb = $('find-exact');
+    const radioAll = $('scope-mode-all');
+    const radioOne = $('scope-mode-one');
+    const dot = $('search-settings-dot');
+    const isOneCol = Boolean(state.scope && state.scope !== 'ALL');
+
+    if (radioAll) radioAll.checked = !isOneCol;
+    if (radioOne) radioOne.checked = isOneCol;
+    if (sel) {
+      sel.value = state.scope || 'ALL';
+      sel.disabled = !isOneCol;
+    }
+    if (exactCb) exactCb.checked = Boolean(state.exact);
+    if (dot) dot.hidden = !isOneCol && !state.exact;
+  }
+
+  function openSearchSettingsPopover() {
+    const p = $('search-settings-popover');
+    const btn = $('btn-search-settings');
+    if (!p || !btn) return;
+    closeAllPopovers('search');
+    syncSearchSettingsUI();
+    positionFloatingPopover(p, btn, 290);
+    p.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeSearchSettingsPopover() {
+    const p = $('search-settings-popover');
+    if (p) p.hidden = true;
+    $('btn-search-settings')?.setAttribute('aria-expanded', 'false');
+  }
+
+  $('btn-search-settings')?.addEventListener('click', () => {
+    const p = $('search-settings-popover');
+    if (p && !p.hidden) closeSearchSettingsPopover();
+    else openSearchSettingsPopover();
+  });
+  $('search-settings-close')?.addEventListener('click', closeSearchSettingsPopover);
+
+  $('scope-mode-all')?.addEventListener('change', () => {
+    state.scope = 'ALL';
+    syncSearchSettingsUI();
+    renderActiveFilters();
+    saveActiveFilterState();
+    if (getSearchValue()) {
+      clearTimeout(searchTimer);
+      state.page = 1;
+      refreshAll();
+    }
+  });
+
+  $('scope-mode-one')?.addEventListener('change', () => {
+    const sel = $('find-scope');
+    if (sel && (!state.scope || state.scope === 'ALL') && state.allColumns.length) {
+      state.scope = state.allColumns[0].key;
+    }
+    syncSearchSettingsUI();
+    renderActiveFilters();
+    saveActiveFilterState();
+    if (getSearchValue()) {
+      clearTimeout(searchTimer);
+      state.page = 1;
+      refreshAll();
+    }
+  });
+
+  $('find-scope')?.addEventListener('change', (e) => {
+    state.scope = e.target.value || 'ALL';
+    syncSearchSettingsUI();
+    renderActiveFilters();
+    saveActiveFilterState();
+    if (getSearchValue()) {
+      clearTimeout(searchTimer);
+      state.page = 1;
+      refreshAll();
+    }
+  });
+
+  $('find-exact')?.addEventListener('change', (e) => {
+    state.exact = Boolean(e.target.checked);
+    syncSearchSettingsUI();
+    renderActiveFilters();
+    saveActiveFilterState();
+    if (getSearchValue()) {
+      clearTimeout(searchTimer);
+      state.page = 1;
+      refreshAll();
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closePopover();
+      closeAllPopovers();
       const rm = $('row-modal');
       if (rm) rm.hidden = true;
     }
   });
+
   document.addEventListener('click', (e) => {
-    const p = $('cat-popover');
-    if (!p || p.hidden) return;
-    if (!p.contains(e.target) && !e.target.closest('#btn-open-cat-popover') && !e.target.closest('#category-filter-select')) {
+    const catPop = $('cat-popover');
+    if (catPop && !catPop.hidden && !catPop.contains(e.target) && !e.target.closest('#btn-open-cat-popover') && !e.target.closest('#category-filter-select')) {
       closePopover();
+    }
+    const colPop = $('columns-popover');
+    if (colPop && !colPop.hidden && !colPop.contains(e.target) && !e.target.closest('#btn-columns-picker')) {
+      closeColumnsPopover();
+    }
+    const searchPop = $('search-settings-popover');
+    if (searchPop && !searchPop.hidden && !searchPop.contains(e.target) && !e.target.closest('#btn-search-settings')) {
+      closeSearchSettingsPopover();
     }
   });
 
-  // ---- find (search synced across topbar and explorer panel) ----
-  function populateFindScope() {
-    const sel = $('find-scope');
-    if (!sel) return;
-    sel.innerHTML = '<option value="ALL">All columns</option>' + state.allColumns.map((c) => `<option value="${esc(c.key)}">${esc(c.label)}</option>`).join('');
-    sel.value = 'ALL';
-  }
   let searchTimer = null;
-  function onSearchChanged(sourceEl) {
-    if (sourceEl) setSearchValue(sourceEl.value);
+  function onSearchChanged() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       state.page = 1;
+      renderActiveFilters();
+      saveActiveFilterState();
       refreshAll();
-    }, 350);
+    }, 320);
   }
-  els.search?.addEventListener('input', () => onSearchChanged(els.search));
-  els.panelSearch?.addEventListener('input', () => onSearchChanged(els.panelSearch));
-  [els.search, els.panelSearch].forEach((inputEl) => {
-    inputEl?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        setSearchValue(inputEl.value);
-        clearTimeout(searchTimer);
-        state.page = 1;
-        refreshAll();
-      }
-    });
+  els.panelSearch?.addEventListener('input', onSearchChanged);
+  els.panelSearch?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(searchTimer);
+      state.page = 1;
+      renderActiveFilters();
+      saveActiveFilterState();
+      refreshAll();
+    }
   });
 
-  $('find-scope')?.addEventListener('change', (e) => {
-    state.scope = e.target.value;
-    if (getSearchValue()) onSearchChanged();
-  });
-  $('find-exact')?.addEventListener('change', (e) => {
-    state.exact = e.target.checked;
-    if (getSearchValue()) onSearchChanged();
-  });
   $('btn-clear-all')?.addEventListener('click', () => {
     state.filters = {};
     state.sort = [];
-    state.group = 'all';
     state.scope = 'ALL';
     state.exact = false;
+    state.year = 'ALL';
+    state.visibleCols = null;
     setSearchValue('');
-    if ($('column-group-select')) $('column-group-select').value = 'all';
+    syncSearchSettingsUI();
     if ($('category-filter-select')) $('category-filter-select').value = '';
-    $('find-scope').value = 'ALL';
-    $('find-exact').checked = false;
+    if (els.yearFilter) els.yearFilter.value = 'ALL';
+    if ($('saved-filter-select')) $('saved-filter-select').value = '';
+    if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
+    closeAllPopovers();
+    renderColumnsButtonTag();
+    clearSavedBatchFilterState(activeBatch?.id);
     afterFilterChange();
   });
 
@@ -1380,7 +2003,7 @@
       };
 
       xhr.upload.onload = () => {
-        setUploadProgress(82, 'Parsing Excel rows, pivots & analytics...');
+        setUploadProgress(82, 'Parsing Excel rows & analytics...');
       };
 
       xhr.onload = () => {
@@ -1476,7 +2099,7 @@
       if (hit413) continue;
 
       for (let workerRetry = 0; workerRetry < 2; workerRetry++) {
-        setUploadProgress(84, 'Parsing Excel rows, pivots & analytics...');
+        setUploadProgress(84, 'Parsing Excel rows & analytics...');
         const completeRes = await fetch('/api/upload/complete', {
           method: 'POST',
           credentials: 'same-origin',
@@ -1578,7 +2201,7 @@
       batchesCache = await batchesRes.json();
       if (els.batchSearch) els.batchSearch.value = '';
       populateBatchSelect(batchesCache);
-      await loadBatch(data);
+      await loadBatch(data, { resetFilters: true });
     } catch (err) {
       if (fb && err?.message !== 'Please sign in first.') {
         fb.textContent = err?.message || 'Unable to upload Excel workbook.';
@@ -1602,7 +2225,7 @@
 
   async function confirmActiveBatch(goNext) {
     if (!activeBatch) return;
-    await fetch(`/api/batches/${activeBatch.id}/confirm`, { method: 'POST' });
+    await api(`/api/batches/${activeBatch.id}/confirm`, { method: 'POST' });
     activeBatch.isConfirmed = true;
     if (els.banner) els.banner.hidden = true;
     if (els.modal) els.modal.hidden = true;
@@ -1611,7 +2234,12 @@
 
   async function rejectActiveBatch() {
     if (!activeBatch) return;
-    await fetch(`/api/batches/${activeBatch.id}`, { method: 'DELETE' });
+    const oldId = activeBatch.id;
+    await api(`/api/batches/${oldId}`, { method: 'DELETE' });
+    await clearSavedBatchFilterState(oldId);
+    if (window.history?.replaceState) {
+      window.history.replaceState(null, '', '/reports');
+    }
     if (els.modal) els.modal.hidden = true;
     showEmptyState();
     $('excel-upload')?.click();
@@ -1684,22 +2312,35 @@
     });
   });
 
-  $('btn-export-excel')?.addEventListener('click', () => {
+  function triggerGridExport(kind) {
     if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
-    window.__DOWNLOAD_BLOB__(`/api/batches/${activeBatch.id}/export/excel`, `${activeBatch.fileName}_Full.xlsx`, 'Exporting Excel Workbook...');
-  });
-  $('btn-filtered-excel')?.addEventListener('click', () => {
-    if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
-    window.__DOWNLOAD_BLOB__(`/api/batches/${activeBatch.id}/export/excel?${buildFilterParams()}`, `${activeBatch.fileName}_Filtered.xlsx`, 'Exporting Filtered Excel...');
-  });
-  $('btn-export-pdf')?.addEventListener('click', () => {
-    if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
-    window.__DOWNLOAD_BLOB__(`/api/batches/${activeBatch.id}/export/pdf`, `${activeBatch.fileName}_Report.pdf`, 'Printing PDF Report...').catch((e) => alert(e.message));
-  });
-  $('btn-filtered-pdf')?.addEventListener('click', () => {
-    if (!activeBatch || !window.__DOWNLOAD_BLOB__) return;
-    window.__DOWNLOAD_BLOB__(`/api/batches/${activeBatch.id}/export/pdf?${buildFilterParams()}`, `${activeBatch.fileName}_Filtered.pdf`, 'Printing Filtered PDF...').catch((e) => alert(e.message));
-  });
+    const qs = buildExportParams();
+    const base = activeBatch.fileName.replace(/\.[^.]+$/, '');
+    const isSubset =
+      Boolean(getSearchValue()) ||
+      (state.year && state.year !== 'ALL') ||
+      Object.keys(state.filters).length > 0 ||
+      (Array.isArray(state.visibleCols) && state.visibleCols.length < state.allColumns.length);
+    const suffix = isSubset ? 'Filtered_Grid' : 'Grid_Export';
+    if (kind === 'xlsx') {
+      window.__DOWNLOAD_BLOB__(
+        `/api/batches/${activeBatch.id}/export/excel?${qs}`,
+        `${base}_${suffix}.xlsx`,
+        'Exporting Grid to Excel...',
+      );
+    } else {
+      window.__DOWNLOAD_BLOB__(
+        `/api/batches/${activeBatch.id}/export/pdf?${qs}`,
+        `${base}_${suffix}.pdf`,
+        'Exporting Grid to PDF...',
+      ).catch((e) => alert(e.message));
+    }
+  }
+
+  $('btn-export-excel')?.addEventListener('click', () => triggerGridExport('xlsx'));
+  $('btn-filtered-excel')?.addEventListener('click', () => triggerGridExport('xlsx'));
+  $('btn-export-pdf')?.addEventListener('click', () => triggerGridExport('pdf'));
+  $('btn-filtered-pdf')?.addEventListener('click', () => triggerGridExport('pdf'));
 
   document.getElementById('btn-export-graphs-pdf')?.addEventListener('click', async () => {
     if (!window.jspdf || !activeBatch) return;
