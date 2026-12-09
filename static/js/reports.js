@@ -157,6 +157,7 @@
   const LS_PRESETS_KEY = 'lg_filter_presets';
   let savedPresetsCache = [];
   let filterSaveTimer = null;
+  let saveStateSeq = 0;
 
   function serializeWorkspaceFilterState() {
     return {
@@ -179,6 +180,7 @@
   function saveActiveFilterState() {
     if (!activeBatch) return;
     const batchId = activeBatch.id;
+    const mine = ++saveStateSeq;
     const payload = serializeWorkspaceFilterState();
     try {
       localStorage.setItem(`${LS_BATCH_PREFIX}${batchId}`, JSON.stringify(payload));
@@ -193,13 +195,14 @@
       body: JSON.stringify({ state: payload }),
     })
       .then((res) => {
-        if (res.ok) setFilterSaveStatus('Filters saved');
+        if (mine === saveStateSeq && res.ok) setFilterSaveStatus('Filters saved');
       })
       .catch(() => {});
   }
 
   async function clearSavedBatchFilterState(batchId) {
     if (!batchId) return;
+    saveStateSeq += 1;
     clearTimeout(filterSaveTimer);
     try {
       localStorage.removeItem(`${LS_BATCH_PREFIX}${batchId}`);
@@ -377,11 +380,17 @@
       els.batchSelect.innerHTML = '<option value="">No matching reports found</option>';
       return;
     }
-    els.batchSelect.innerHTML = list
-      .map((b) => `<option value="${esc(b.id)}">${esc(b.fileName)} (${fmt(b.rowCount)} rows)</option>`)
-      .join('');
-    if (activeBatch && list.some((b) => b.id === activeBatch.id)) {
+    const activeInList = activeBatch && list.some((b) => b.id === activeBatch.id);
+    const promptOpt = query && !activeInList ? `<option value="">Select matching report (${list.length})…</option>` : '';
+    els.batchSelect.innerHTML =
+      promptOpt +
+      list
+        .map((b) => `<option value="${esc(b.id)}">${esc(b.fileName)} (${fmt(b.rowCount)} rows)</option>`)
+        .join('');
+    if (activeInList) {
       els.batchSelect.value = String(activeBatch.id);
+    } else if (query) {
+      els.batchSelect.value = '';
     }
   }
 
@@ -413,9 +422,11 @@
     state.exact = false;
     state.year = 'ALL';
     state.visibleCols = null;
+    lastCategoryKey = '';
     setSearchValue('');
     syncSearchSettingsUI();
     if (els.yearFilter) els.yearFilter.value = 'ALL';
+    if ($('category-filter-select')) $('category-filter-select').value = '';
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
     if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
     if ($('save-filter-form')) $('save-filter-form').hidden = true;
@@ -474,9 +485,6 @@
     beginBusy();
     try {
       await Promise.all([fetchRows(mr), fetchAnalytics(ma)]);
-      if (pop.mode === 'values' && pop.key && !$('cat-popover')?.hidden) {
-        openPopover(pop.key, pop.btn).catch(() => {});
-      }
     } catch (e) {
       /* session ended, aborted, or request failed */
     } finally {
@@ -728,17 +736,20 @@
     const sel = els.yearFilter;
     if (!sel) return;
     const want = ['ALL', ...years.map(String)];
+    const prevYear = state.year;
     const targetYear = want.includes(state.year) ? state.year : 'ALL';
     if (state.year !== targetYear) state.year = targetYear;
     const have = Array.from(sel.options).map((o) => o.value);
-    if (want.join('|') === have.join('|')) {
-      if (sel.value !== targetYear) sel.value = targetYear;
-      return;
+    if (want.join('|') !== have.join('|')) {
+      sel.innerHTML = years.length
+        ? '<option value="ALL">All Years</option>' + years.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
+        : '<option value="ALL">All Years</option>';
     }
-    sel.innerHTML = years.length
-      ? '<option value="ALL">All Years</option>' + years.map((y) => `<option value="${esc(y)}">Year ${esc(y)}</option>`).join('')
-      : '<option value="ALL">All Years</option>';
-    sel.value = targetYear;
+    if (sel.value !== targetYear) sel.value = targetYear;
+    if (prevYear !== targetYear) {
+      renderActiveFilters();
+      saveActiveFilterState();
+    }
   }
   els.yearFilter?.addEventListener('change', () => {
     state.year = els.yearFilter?.value || 'ALL';
@@ -878,10 +889,23 @@
     return cols.map((c, idx) => ({ c, idx })).sort((a, b) => rank(a.c) - rank(b.c) || a.idx - b.idx).map((x) => x.c);
   }
 
+  let lastCategoryKey = '';
+
+  function syncPopoverPanelLayer() {
+    const panel = $('cat-panel');
+    if (!panel) return;
+    const anyOpen =
+      ($('cat-popover') && !$('cat-popover').hidden) ||
+      ($('columns-popover') && !$('columns-popover').hidden) ||
+      ($('search-settings-popover') && !$('search-settings-popover').hidden);
+    panel.classList.toggle('has-open-popover', Boolean(anyOpen));
+  }
+
   function closeAllPopovers(except) {
     if (except !== 'cat') closePopover();
     if (except !== 'columns') closeColumnsPopover();
     if (except !== 'search') closeSearchSettingsPopover();
+    syncPopoverPanelLayer();
   }
 
   function positionFloatingPopover(popoverEl, anchorEl, preferredWidth) {
@@ -891,7 +915,7 @@
     const br = anchorEl.getBoundingClientRect();
     const width = preferredWidth || popoverEl.offsetWidth || 320;
     let left = br.left - pr.left;
-    left = Math.max(8, Math.min(left, pr.width - width - 8));
+    left = Math.max(8, Math.min(left, Math.max(8, pr.width - width - 8)));
     popoverEl.style.left = `${left}px`;
     popoverEl.style.top = `${br.bottom - pr.top + 8}px`;
   }
@@ -909,6 +933,7 @@
     const listEl = $('columns-pop-list');
     const countEl = $('columns-pop-count');
     if (!listEl) return;
+    const prevScroll = listEl.scrollTop;
     const term = ($('columns-pop-search')?.value || '').trim().toLowerCase();
     const visSet = Array.isArray(state.visibleCols)
       ? new Set(state.visibleCols)
@@ -944,6 +969,7 @@
         )
         .join('');
     }
+    listEl.scrollTop = prevScroll;
     const visCount = visibleGridColumns().length;
     if (countEl) countEl.textContent = `${visCount} of ${state.allColumns.length} visible`;
   }
@@ -958,12 +984,14 @@
     positionFloatingPopover(p, btn, 350);
     p.hidden = false;
     btn.setAttribute('aria-expanded', 'true');
+    syncPopoverPanelLayer();
   }
 
   function closeColumnsPopover() {
     const p = $('columns-popover');
     if (p) p.hidden = true;
     $('btn-columns-picker')?.setAttribute('aria-expanded', 'false');
+    syncPopoverPanelLayer();
   }
 
   $('btn-columns-picker')?.addEventListener('click', () => {
@@ -1023,7 +1051,7 @@
     }
     const top8 = cols.slice(0, 8);
     const rest = cols.slice(8);
-    const prev = sel.value;
+    const openKey = !$('cat-popover')?.hidden && pop.mode === 'values' ? pop.key : '';
     sel.disabled = false;
     if (btn) btn.disabled = false;
     sel.innerHTML =
@@ -1036,7 +1064,11 @@
         })
         .join('') +
       (rest.length ? `<option value="__MORE__">More columns… (${rest.length})</option>` : '');
-    if (prev && top8.some((c) => c.key === prev)) sel.value = prev;
+    if (openKey && top8.some((c) => c.key === openKey)) {
+      sel.value = openKey;
+    } else {
+      sel.value = '';
+    }
   }
 
   $('category-filter-select')?.addEventListener('change', () => {
@@ -1054,17 +1086,22 @@
   });
 
   $('btn-open-cat-popover')?.addEventListener('click', () => {
-    const sel = $('category-filter-select');
-    if (!sel) return;
-    if (!sel.value) {
-      const topFirst = categoryColumns()[0];
-      if (topFirst) sel.value = topFirst.key;
+    const catPop = $('cat-popover');
+    if (catPop && !catPop.hidden) {
+      closePopover();
+      return;
     }
-    if (sel.value === '__MORE__') {
-      sel.value = '';
-      openMoreColumnsPopover($('btn-open-cat-popover'));
-    } else if (sel.value) {
-      openPopover(sel.value, $('btn-open-cat-popover'));
+    const sel = $('category-filter-select');
+    const chosen =
+      (sel?.value && sel.value !== '__MORE__' ? sel.value : '') ||
+      (lastCategoryKey && state.allColumns.some((c) => c.key === lastCategoryKey) ? lastCategoryKey : '') ||
+      categoryColumns()[0]?.key ||
+      '';
+    if (chosen) {
+      if (sel && Array.from(sel.options).some((o) => o.value === chosen)) {
+        sel.value = chosen;
+      }
+      openPopover(chosen, $('btn-open-cat-popover'));
     }
   });
 
@@ -1087,7 +1124,7 @@
     Object.entries(state.filters).forEach(([k, vals]) => {
       const nice = vals.map((v) => (v === '__BLANK__' ? '(Blanks)' : v));
       const shown = nice.slice(0, 3).join(', ') + (nice.length > 3 ? ` +${nice.length - 3}` : '');
-      chips.push(`<span class="chip"><strong>${esc(label(k))}:</strong> ${esc(shown)} <button type="button" class="chip-x" data-remove-filter="${esc(k)}" aria-label="Remove ${esc(label(k))} filter">✕</button></span>`);
+      chips.push(`<span class="chip chip-edit" data-edit-filter="${esc(k)}" title="Click to edit filter"><strong>${esc(label(k))}:</strong> ${esc(shown)} <button type="button" class="chip-x" data-remove-filter="${esc(k)}" aria-label="Remove ${esc(label(k))} filter">✕</button></span>`);
     });
     if (Array.isArray(state.visibleCols) && state.visibleCols.length < state.allColumns.length) {
       chips.push(`<span class="chip"><strong>Columns:</strong> ${state.visibleCols.length}/${state.allColumns.length} shown <button type="button" class="chip-x" data-reset-cols="true" aria-label="Show all columns">✕</button></span>`);
@@ -1120,18 +1157,28 @@
       return;
     }
     const x = e.target.closest('[data-remove-filter]');
-    if (!x) return;
-    delete state.filters[x.getAttribute('data-remove-filter')];
-    afterFilterChange();
+    if (x) {
+      delete state.filters[x.getAttribute('data-remove-filter')];
+      afterFilterChange();
+      return;
+    }
+    const editChip = e.target.closest('[data-edit-filter]');
+    if (editChip) {
+      const colKey = editChip.getAttribute('data-edit-filter');
+      if (colKey) {
+        e.stopPropagation();
+        openPopover(colKey, $('btn-open-cat-popover') || $('category-filter-select'));
+      }
+    }
   });
 
-  function afterFilterChange() {
+  function afterFilterChange(opts = {}) {
     state.page = 1;
     if ($('saved-filter-select')) $('saved-filter-select').value = '';
     if ($('btn-delete-saved-filter')) $('btn-delete-saved-filter').hidden = true;
     renderCategoryDropdown();
     renderActiveFilters();
-    saveActiveFilterState();
+    if (!opts.skipSave) saveActiveFilterState();
     refreshAll();
   }
 
@@ -1228,7 +1275,7 @@
   });
 
   // ---- Category Value & More Columns Popover ----
-  const pop = { mode: 'values', key: null, items: [], selected: new Set(), btn: null, hadFilter: false, truncated: false, distinct: 0 };
+  const pop = { mode: 'values', key: null, items: [], selected: new Set(), btn: null, hadFilter: false, didClear: false, truncated: false, distinct: 0 };
 
   function openMoreColumnsPopover(btn) {
     if (!activeBatch) return;
@@ -1236,6 +1283,7 @@
     pop.mode = 'columns';
     pop.key = null;
     pop.btn = btn;
+    pop.didClear = false;
     const rest = categoryColumns().slice(8);
     $('cat-pop-title').textContent = `More Columns (${rest.length})`;
     $('cat-pop-search').value = '';
@@ -1246,6 +1294,7 @@
     renderMoreColumnsList();
     positionFloatingPopover($('cat-popover'), btn, 320);
     $('cat-popover').hidden = false;
+    syncPopoverPanelLayer();
   }
 
   function renderMoreColumnsList() {
@@ -1266,9 +1315,11 @@
   async function openPopover(key, btn) {
     if (!activeBatch) return;
     closeAllPopovers('cat');
+    lastCategoryKey = key;
     pop.mode = 'values';
     pop.key = key;
     pop.btn = btn;
+    pop.didClear = false;
     const meta = state.allColumns.find((c) => c.key === key);
     $('cat-pop-title').textContent = meta?.label || 'Category';
     $('cat-pop-search').value = '';
@@ -1278,6 +1329,7 @@
     $('cat-pop-list').innerHTML = '<div class="muted-meta" style="padding:10px;">Loading values…</div>';
     positionFloatingPopover($('cat-popover'), btn, 320);
     $('cat-popover').hidden = false;
+    syncPopoverPanelLayer();
 
     const qs = buildFilterParams();
     qs.set('key', key);
@@ -1313,10 +1365,24 @@
     return term ? pop.items.filter((i) => i.label.toLowerCase().includes(term)) : pop.items;
   }
 
+  function effectivePopSelection() {
+    const term = ($('cat-pop-search')?.value || '').trim();
+    const vis = visibleItems();
+    if (term && !pop.didClear && !pop.hadFilter && vis.length < pop.items.length) {
+      const visSet = new Set(vis.map((i) => i.value));
+      const allHiddenStillChecked = pop.items.every((i) => visSet.has(i.value) || pop.selected.has(i.value));
+      if (allHiddenStillChecked) {
+        return vis.filter((i) => pop.selected.has(i.value)).map((i) => i.value);
+      }
+    }
+    return Array.from(pop.selected);
+  }
+
   function updatePopCount() {
+    const eff = effectivePopSelection();
     const suffix = pop.truncated ? ` (top ${pop.items.length} of ${fmt(pop.distinct)})` : '';
-    $('cat-pop-count').textContent = `${pop.selected.size} of ${pop.items.length} selected${suffix}`;
-    $('cat-pop-apply').disabled = pop.selected.size === 0;
+    $('cat-pop-count').textContent = `${eff.length} of ${pop.items.length} selected${suffix}`;
+    $('cat-pop-apply').disabled = eff.length === 0;
   }
 
   function renderPopList() {
@@ -1359,20 +1425,23 @@
     renderPopList();
   });
   $('cat-select-none')?.addEventListener('click', () => {
-    visibleItems().forEach((i) => pop.selected.delete(i.value));
+    pop.selected.clear();
+    pop.didClear = true;
     renderPopList();
   });
   $('cat-pop-apply')?.addEventListener('click', () => {
-    if (pop.mode !== 'values' || !pop.key || pop.selected.size === 0) return;
+    const chosen = effectivePopSelection();
+    if (pop.mode !== 'values' || !pop.key || chosen.length === 0) return;
+    const chosenSet = new Set(chosen);
     const allSelected =
       !pop.truncated &&
-      pop.selected.size === pop.items.length &&
-      pop.items.every((i) => pop.selected.has(i.value)) &&
+      chosenSet.size === pop.items.length &&
+      pop.items.every((i) => chosenSet.has(i.value)) &&
       pop.items.every((i) => i.count > 0);
     if (allSelected) {
       delete state.filters[pop.key];
     } else {
-      state.filters[pop.key] = Array.from(pop.selected);
+      state.filters[pop.key] = chosen;
     }
     closePopover();
     afterFilterChange();
@@ -1381,6 +1450,9 @@
     const p = $('cat-popover');
     if (p) p.hidden = true;
     pop.key = null;
+    const sel = $('category-filter-select');
+    if (sel) sel.value = '';
+    syncPopoverPanelLayer();
   }
   $('cat-pop-close')?.addEventListener('click', closePopover);
 
@@ -1421,12 +1493,14 @@
     positionFloatingPopover(p, btn, 290);
     p.hidden = false;
     btn.setAttribute('aria-expanded', 'true');
+    syncPopoverPanelLayer();
   }
 
   function closeSearchSettingsPopover() {
     const p = $('search-settings-popover');
     if (p) p.hidden = true;
     $('btn-search-settings')?.setAttribute('aria-expanded', 'false');
+    syncPopoverPanelLayer();
   }
 
   $('btn-search-settings')?.addEventListener('click', () => {
@@ -1495,17 +1569,51 @@
     }
   });
 
+  [
+    ['cat-popover', 'cat'],
+    ['columns-popover', 'columns'],
+    ['search-settings-popover', 'search'],
+  ].forEach(([id, tag]) => {
+    $(id)?.addEventListener(
+      'click',
+      (e) => {
+        e.__lgInsidePop = tag;
+      },
+      true,
+    );
+  });
+
   document.addEventListener('click', (e) => {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const target = e.target;
     const catPop = $('cat-popover');
-    if (catPop && !catPop.hidden && !catPop.contains(e.target) && !e.target.closest('#btn-open-cat-popover') && !e.target.closest('#category-filter-select')) {
+    if (
+      catPop &&
+      !catPop.hidden &&
+      e.__lgInsidePop !== 'cat' &&
+      !path.includes(catPop) &&
+      (!target || (!catPop.contains(target) && !target.closest?.('#btn-open-cat-popover') && !target.closest?.('#category-filter-select')))
+    ) {
       closePopover();
     }
     const colPop = $('columns-popover');
-    if (colPop && !colPop.hidden && !colPop.contains(e.target) && !e.target.closest('#btn-columns-picker')) {
+    if (
+      colPop &&
+      !colPop.hidden &&
+      e.__lgInsidePop !== 'columns' &&
+      !path.includes(colPop) &&
+      (!target || (!colPop.contains(target) && !target.closest?.('#btn-columns-picker')))
+    ) {
       closeColumnsPopover();
     }
     const searchPop = $('search-settings-popover');
-    if (searchPop && !searchPop.hidden && !searchPop.contains(e.target) && !e.target.closest('#btn-search-settings')) {
+    if (
+      searchPop &&
+      !searchPop.hidden &&
+      e.__lgInsidePop !== 'search' &&
+      !path.includes(searchPop) &&
+      (!target || (!searchPop.contains(target) && !target.closest?.('#btn-search-settings')))
+    ) {
       closeSearchSettingsPopover();
     }
   });
@@ -1539,6 +1647,7 @@
     state.exact = false;
     state.year = 'ALL';
     state.visibleCols = null;
+    lastCategoryKey = '';
     setSearchValue('');
     syncSearchSettingsUI();
     if ($('category-filter-select')) $('category-filter-select').value = '';
@@ -1548,7 +1657,7 @@
     closeAllPopovers();
     renderColumnsButtonTag();
     clearSavedBatchFilterState(activeBatch?.id);
-    afterFilterChange();
+    afterFilterChange({ skipSave: true });
   });
 
   function resolveCompanyColor(name, fallbackIdx) {
